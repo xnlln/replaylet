@@ -56,6 +56,11 @@ impl Gpu {
             let video_context: ID3D11VideoContext = context.cast().ctx("GPU has no D3D11 video context")?;
 
             let dxgi: IDXGIDevice = device.cast().ctx("IDXGIDevice")?;
+            // Higher GPU scheduling priority so a GPU-bound game doesn't starve capture.
+            match dxgi.SetGPUThreadPriority(7) {
+                Ok(()) => crate::info!("GPU thread priority raised"),
+                Err(_) => crate::info!("GPU thread priority unchanged (needs admin rights)"),
+            }
             let adapter = dxgi
                 .GetAdapter()
                 .and_then(|a| a.GetDesc())

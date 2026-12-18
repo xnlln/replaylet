@@ -61,6 +61,13 @@ pub struct Settings {
     /// e.g. "F9", "Ctrl+Shift+KeyR".
     pub hotkey: String,
     pub minimize_to_tray: bool,
+    /// Instant replay: keep the last `replay_secs` seconds encoded in memory.
+    pub replay_enabled: bool,
+    pub replay_secs: u32,
+    /// Hotkey that saves the replay buffer as a clip, e.g. "Alt+F10".
+    pub clip_hotkey: String,
+    /// Play a sound when a clip is saved (useful in fullscreen games).
+    pub clip_sound: bool,
 }
 
 impl Default for Settings {
@@ -77,11 +84,24 @@ impl Default for Settings {
             output_dir: crate::util::default_output_dir(),
             hotkey: "F9".into(),
             minimize_to_tray: false,
+            replay_enabled: true,
+            replay_secs: 30,
+            clip_hotkey: "Alt+F10".into(),
+            clip_sound: true,
         }
     }
 }
 
 /// Recommended H.264 bitrate for screen content.
+/// Replay lengths offered in the UI (seconds).
+pub const REPLAY_CHOICES: [u32; 6] = [10, 15, 30, 60, 120, 300];
+
+/// Approximate RAM the replay buffer needs, in MB (video + audio, compressed).
+pub fn replay_memory_mb(s: &Settings) -> u32 {
+    let kbps = s.effective_kbps() + if s.system_audio || s.microphone { 192 } else { 0 };
+    (kbps as u64 * (s.replay_secs as u64 + 2) / 8 / 1000) as u32
+}
+
 pub fn recommended_kbps(height: u32, fps: u32) -> u32 {
     match (height >= 1080, fps >= 60) {
         (true, false) => 8_000,
@@ -137,6 +157,10 @@ pub fn load() -> Settings {
             "output_dir" if !v.is_empty() => s.output_dir = PathBuf::from(v),
             "hotkey" if !v.is_empty() => s.hotkey = v.to_string(),
             "minimize_to_tray" => s.minimize_to_tray = b,
+            "replay_enabled" => s.replay_enabled = b,
+            "replay_secs" => s.replay_secs = v.parse::<u32>().unwrap_or(30).clamp(5, 600),
+            "clip_hotkey" => s.clip_hotkey = v.to_string(),
+            "clip_sound" => s.clip_sound = b,
             _ => {}
         }
     }
@@ -149,7 +173,7 @@ pub fn save(s: &Settings) -> std::io::Result<()> {
         SourceSel::Window { .. } => 0,
     };
     let text = format!(
-        "# Swift screen recorder settings\nmonitor={monitor}\nheight={}\nfps={}\nbitrate_kbps={}\npreset={}\nsystem_audio={}\nmicrophone={}\nshow_cursor={}\noutput_dir={}\nhotkey={}\nminimize_to_tray={}\n",
+        "# Swift screen recorder settings\nmonitor={monitor}\nheight={}\nfps={}\nbitrate_kbps={}\npreset={}\nsystem_audio={}\nmicrophone={}\nshow_cursor={}\noutput_dir={}\nhotkey={}\nminimize_to_tray={}\nreplay_enabled={}\nreplay_secs={}\nclip_hotkey={}\nclip_sound={}\n",
         s.height,
         s.fps,
         s.bitrate_kbps,
@@ -160,6 +184,10 @@ pub fn save(s: &Settings) -> std::io::Result<()> {
         s.output_dir.display(),
         s.hotkey,
         s.minimize_to_tray as u8,
+        s.replay_enabled as u8,
+        s.replay_secs,
+        s.clip_hotkey,
+        s.clip_sound as u8,
     );
     std::fs::write(config_path(), text)
 }

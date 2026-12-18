@@ -1,13 +1,16 @@
-//! Recording controller. A dedicated thread owns the active recording and is
-//! driven by commands (UI button, global hotkey, tray menu), so recording
-//! keeps working while the window is minimized or hidden, and slow work
-//! (finalizing the MP4) never blocks the UI thread.
+//! Controller + capture/encode pipeline.
 //!
-//! Threads per recording: capture (WGC + GPU convert), audio (WASAPI + mix),
-//! encoder (sink writer). They talk through one bounded channel.
+//! One pipeline (capture → GPU convert → H.264/AAC encoders → packet hub)
+//! runs while Instant Replay is on or a recording is active. Recording and
+//! "save clip" are both just consumers of the same encoded packets, so doing
+//! both at once costs nothing extra.
+//!
+//! A dedicated controller thread owns the pipeline and is driven by commands
+//! (UI button, global hotkeys, tray menu), so everything keeps working while
+//! the window is minimized or hidden in the tray.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicIsize, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -19,29 +22,37 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IsWindow, SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
 };
 
+use crate::aenc::AacEncoder;
 use crate::capture::{self, Capturer, Target};
-use crate::config::{Settings, SourceSel};
-use crate::encoder::{EncMsg, Encoder, EncoderConfig, unique_path};
+use crate::config::{Preset, Settings, SourceSel};
 use crate::gpu::Gpu;
+use crate::mfutil::Formats;
+use crate::mux::unique_path;
+use crate::replay::{self, HubMsg, RecResult};
 use crate::util::{Ctx, Res, SendBox, qpc_100ns};
+use crate::venc::{VencConfig, VideoEncoder};
 
-/// Our own top-level window (set by the UI), excluded from monitor capture.
+/// Our own top-level window (set by the UI), excluded from display capture.
 pub static OWN_HWND: AtomicIsize = AtomicIsize::new(0);
 
-/// State shared by the threads of one recording.
+/// State shared by the threads of one pipeline.
 #[derive(Default)]
 pub struct RecShared {
     pub stop: AtomicBool,
     pub frames: AtomicU64,
     pub dropped: AtomicU64,
-    /// Why the recording ended on its own (text, is_error).
+    /// Ask the video encoder for an IDR frame (recording start).
+    pub force_key: AtomicBool,
+    /// How much replay is currently buffered, in ms.
+    pub buffered_ms: AtomicI64,
+    /// Why the pipeline ended on its own (text, is_error).
     pub ended: Mutex<Option<(String, bool)>>,
     /// Non-fatal notice for the status line.
     pub notice: Mutex<Option<String>>,
 }
 
 impl RecShared {
-    /// Ends the recording from a worker thread (window closed, device lost...).
+    /// Ends the pipeline from a worker thread (window closed, device lost...).
     pub fn finish(&self, msg: &str, is_error: bool) {
         if is_error {
             crate::error!("{msg}");
@@ -81,6 +92,10 @@ pub struct Status {
     pub frames: u64,
     pub dropped: u64,
     pub out_size: (u32, u32),
+    /// Instant replay buffer is running.
+    pub replay_active: bool,
+    pub replay_buffered: f32,
+    pub saving_clip: bool,
 }
 
 impl Default for Status {
@@ -95,16 +110,23 @@ impl Default for Status {
             frames: 0,
             dropped: 0,
             out_size: (0, 0),
+            replay_active: false,
+            replay_buffered: 0.0,
+            saving_clip: false,
         }
     }
 }
 
-#[derive(Debug)]
 pub enum Command {
     Start,
     Stop,
     Toggle,
+    SaveClip,
+    /// Settings were edited (applied after a short quiet period).
+    SettingsChanged,
     Quit,
+    /// Internal: a clip writer finished.
+    ClipDone(Res<(PathBuf, f64)>),
 }
 
 pub type Notify = Arc<dyn Fn() + Send + Sync>;
@@ -121,10 +143,10 @@ impl Controller {
         let (tx, rx) = mpsc::channel();
         let status = Arc::new(Mutex::new(Status::default()));
         let settings = Arc::new(Mutex::new(settings));
-        let (st, se) = (status.clone(), settings.clone());
+        let (st, se, tx2) = (status.clone(), settings.clone(), tx.clone());
         let thread = std::thread::Builder::new()
             .name("swift-controller".into())
-            .spawn(move || controller_thread(rx, st, se, notify))
+            .spawn(move || Ctl::new(st, se, notify, tx2).run(rx))
             .ok();
         Controller { tx, status, settings, thread }
     }
@@ -150,137 +172,397 @@ impl Controller {
     }
 }
 
-fn controller_thread(rx: Receiver<Command>, status: Arc<Mutex<Status>>, settings: Arc<Mutex<Settings>>, notify: Notify) {
-    crate::util::com_init_mta();
-    if let Err(e) = unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL) } {
-        set_status(&status, &notify, |s| {
-            s.message = format!("Media Foundation is not available: {}", e.message());
-            s.is_error = true;
-        });
-        crate::error!("MFStartup failed: {}", e.message());
-    }
-    let mut rec: Option<Recording> = None;
-    loop {
-        let cmd = rx.recv_timeout(Duration::from_millis(250));
-        let start = matches!(cmd, Ok(Command::Start)) || (matches!(cmd, Ok(Command::Toggle)) && rec.is_none());
-        let stop = matches!(cmd, Ok(Command::Stop) | Ok(Command::Quit) | Err(RecvTimeoutError::Disconnected))
-            || (matches!(cmd, Ok(Command::Toggle)) && rec.is_some());
+/// Pipeline-relevant settings: a change here restarts the pipeline.
+#[derive(Clone, PartialEq, Debug)]
+struct PipeCfg {
+    source: SourceSel,
+    height: u32,
+    fps: u32,
+    kbps: u32,
+    preset: Preset,
+    system_audio: bool,
+    microphone: bool,
+    show_cursor: bool,
+}
 
-        if start && rec.is_none() {
-            let s = settings.lock().map(|s| s.clone()).unwrap_or_default();
-            set_status(&status, &notify, |st| {
-                st.state = RecState::Starting;
-                st.message = "Starting…".into();
-                st.is_error = false;
+impl PipeCfg {
+    fn from(s: &Settings) -> PipeCfg {
+        PipeCfg {
+            source: s.source.clone(),
+            height: s.height,
+            fps: s.fps,
+            kbps: s.effective_kbps(),
+            preset: s.preset,
+            system_audio: s.system_audio,
+            microphone: s.microphone,
+            show_cursor: s.show_cursor,
+        }
+    }
+}
+
+struct Ctl {
+    status: Arc<Mutex<Status>>,
+    settings: Arc<Mutex<Settings>>,
+    notify: Notify,
+    events: Sender<Command>,
+    pipe: Option<Pipeline>,
+    recording: bool,
+    settings_dirty: Option<Instant>,
+    retry_at: Option<Instant>,
+    retries: u32,
+}
+
+impl Ctl {
+    fn new(status: Arc<Mutex<Status>>, settings: Arc<Mutex<Settings>>, notify: Notify, events: Sender<Command>) -> Ctl {
+        Ctl { status, settings, notify, events, pipe: None, recording: false, settings_dirty: None, retry_at: None, retries: 0 }
+    }
+
+    fn settings(&self) -> Settings {
+        self.settings.lock().map(|s| s.clone()).unwrap_or_default()
+    }
+
+    fn set(&self, f: impl FnOnce(&mut Status)) {
+        if let Ok(mut s) = self.status.lock() {
+            f(&mut s);
+        }
+        (self.notify)();
+    }
+
+    fn run(mut self, rx: Receiver<Command>) {
+        crate::util::com_init_mta();
+        if let Err(e) = unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL) } {
+            self.set(|s| {
+                s.message = format!("Media Foundation is not available: {}", e.message());
+                s.is_error = true;
             });
-            match Recording::start(&s) {
-                Ok(r) => {
-                    let msg = format!(
-                        "Recording {}×{} @ {} fps, {} kbps → {}",
-                        r.size.0,
-                        r.size.1,
-                        s.fps,
-                        s.effective_kbps(),
-                        r.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
-                    );
-                    let enc = r.encoder.clone();
-                    let size = r.size;
-                    set_status(&status, &notify, |st| {
-                        st.state = RecState::Recording;
-                        st.started = Some(Instant::now());
-                        st.message = msg;
-                        st.is_error = false;
+        }
+        if self.settings().replay_enabled {
+            self.apply_settings();
+        }
+        loop {
+            match rx.recv_timeout(Duration::from_millis(250)) {
+                Ok(Command::Start) => self.start_recording(),
+                Ok(Command::Stop) => self.stop_recording(),
+                Ok(Command::Toggle) => {
+                    if self.recording {
+                        self.stop_recording()
+                    } else {
+                        self.start_recording()
+                    }
+                }
+                Ok(Command::SaveClip) => self.save_clip(),
+                Ok(Command::SettingsChanged) => self.settings_dirty = Some(Instant::now()),
+                Ok(Command::ClipDone(r)) => self.clip_done(r),
+                Ok(Command::Quit) | Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+            // Apply edited settings once the user stops fiddling (and not mid-recording).
+            if let Some(t) = self.settings_dirty {
+                if !self.recording && t.elapsed() > Duration::from_millis(700) {
+                    self.settings_dirty = None;
+                    self.retries = 0;
+                    self.apply_settings();
+                }
+            }
+            if let Some(t) = self.retry_at {
+                if Instant::now() >= t && !self.recording {
+                    self.retry_at = None;
+                    crate::info!("restarting instant replay (attempt {})", self.retries);
+                    self.apply_settings();
+                }
+            }
+            self.poll_pipeline();
+        }
+        if self.recording {
+            self.stop_recording();
+        }
+        if let Some(p) = self.pipe.take() {
+            p.stop();
+        }
+        unsafe {
+            let _ = MFShutdown();
+        }
+    }
+
+    /// Makes the running pipeline match the settings.
+    fn apply_settings(&mut self) {
+        let s = self.settings();
+        let want = PipeCfg::from(&s);
+        if let Some(p) = &self.pipe {
+            let _ = p.hub.send(HubMsg::SetKeep(if s.replay_enabled { s.replay_secs } else { 0 }));
+            if p.cfg == want && (s.replay_enabled || self.recording) {
+                self.update_replay_status(&s);
+                return;
+            }
+            if let Some(p) = self.pipe.take() {
+                p.stop();
+            }
+        }
+        if s.replay_enabled {
+            match Pipeline::start(&s, self.events.clone()) {
+                Ok(p) => {
+                    let enc = p.encoder.clone();
+                    let size = p.size;
+                    self.pipe = Some(p);
+                    self.set(|st| {
                         st.encoder = enc;
-                        st.frames = 0;
-                        st.dropped = 0;
                         st.out_size = size;
+                        if !st.is_error || st.message.contains("replay") {
+                            st.message = format!("Instant replay on — press {} to save the last {} s.", label(&s.clip_hotkey), s.replay_secs);
+                            st.is_error = false;
+                        }
                     });
-                    rec = Some(r);
                 }
                 Err(e) => {
-                    crate::error!("start failed: {e}");
-                    set_status(&status, &notify, |st| {
-                        st.state = RecState::Idle;
-                        st.started = None;
-                        st.message = e;
+                    self.set(|st| {
+                        st.message = format!("Instant replay could not start: {e}");
                         st.is_error = true;
                     });
                 }
             }
         }
+        self.update_replay_status(&s);
+    }
 
-        // Live stats; also notice when a worker ended the recording.
-        let mut auto_stop = false;
-        if let Some(r) = &rec {
-            let frames = r.shared.frames.load(Ordering::Relaxed);
-            let dropped = r.shared.dropped.load(Ordering::Relaxed);
-            let notice = r.shared.notice.lock().ok().and_then(|mut n| n.take());
-            auto_stop = r.shared.stop.load(Ordering::SeqCst);
-            set_status(&status, &notify, |st| {
-                st.frames = frames;
-                st.dropped = dropped;
-                if let Some(n) = notice {
-                    st.message = n;
-                }
+    fn update_replay_status(&self, s: &Settings) {
+        let active = s.replay_enabled && self.pipe.is_some();
+        self.set(|st| st.replay_active = active);
+    }
+
+    fn ensure_pipeline(&mut self, s: &Settings) -> Res<()> {
+        let want = PipeCfg::from(s);
+        if self.pipe.as_ref().map(|p| p.cfg != want).unwrap_or(false) {
+            if let Some(p) = self.pipe.take() {
+                p.stop();
+            }
+        }
+        if self.pipe.is_none() {
+            let p = Pipeline::start(s, self.events.clone())?;
+            let _ = p.hub.send(HubMsg::SetKeep(if s.replay_enabled { s.replay_secs } else { 0 }));
+            let (enc, size) = (p.encoder.clone(), p.size);
+            self.pipe = Some(p);
+            self.set(|st| {
+                st.encoder = enc;
+                st.out_size = size;
             });
         }
+        Ok(())
+    }
 
-        if (stop || auto_stop) && rec.is_some() {
-            let r = rec.take().unwrap();
-            set_status(&status, &notify, |st| {
-                st.state = RecState::Stopping;
-                st.message = "Finalizing file…".into();
-            });
-            let (path, ended, result, stats) = r.stop();
-            set_status(&status, &notify, |st| {
-                st.state = RecState::Idle;
-                st.started = None;
-                st.frames = stats.0;
-                st.dropped = stats.1;
-                match (&result, &ended) {
-                    (Err(e), _) => {
-                        st.message = e.clone();
-                        st.is_error = true;
-                    }
-                    (Ok(()), Some((m, err))) => {
-                        st.message = format!("{m} Saved {}", path.display());
-                        st.is_error = *err;
-                        st.last_file = Some(path.clone());
-                    }
-                    (Ok(()), None) => {
-                        st.message = format!("Saved {}", path.display());
-                        st.is_error = false;
-                        st.last_file = Some(path.clone());
-                    }
-                }
-            });
+    fn start_recording(&mut self) {
+        if self.recording {
+            return;
         }
+        let s = self.settings();
+        self.set(|st| {
+            st.state = RecState::Starting;
+            st.message = "Starting…".into();
+            st.is_error = false;
+        });
+        let r = check_writable(&s.output_dir).and_then(|_| self.ensure_pipeline(&s));
+        match r {
+            Ok(()) => {
+                let p = self.pipe.as_ref().unwrap();
+                let path = unique_path(&s.output_dir, "Recording");
+                let from = qpc_100ns() - p.t0;
+                let _ = p.hub.send(HubMsg::StartRecording { path: path.clone(), from });
+                self.recording = true;
+                crate::info!("recording to {}", path.display());
+                let msg = format!(
+                    "Recording {}×{} @ {} fps, {} kbps → {}",
+                    p.size.0,
+                    p.size.1,
+                    s.fps,
+                    s.effective_kbps(),
+                    path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+                );
+                self.set(|st| {
+                    st.state = RecState::Recording;
+                    st.started = Some(Instant::now());
+                    st.message = msg;
+                });
+            }
+            Err(e) => {
+                crate::error!("start failed: {e}");
+                self.set(|st| {
+                    st.state = RecState::Idle;
+                    st.started = None;
+                    st.message = e;
+                    st.is_error = true;
+                });
+            }
+        }
+        self.update_replay_status(&s);
+    }
 
-        if matches!(cmd, Ok(Command::Quit) | Err(RecvTimeoutError::Disconnected)) {
-            break;
+    fn stop_recording(&mut self) {
+        if !self.recording {
+            return;
+        }
+        self.recording = false;
+        self.set(|st| {
+            st.state = RecState::Stopping;
+            st.message = "Finalizing file…".into();
+        });
+        let s = self.settings();
+        let result = match &self.pipe {
+            Some(p) => {
+                let (tx, rx) = mpsc::channel();
+                let _ = p.hub.send(HubMsg::StopRecording(tx));
+                rx.recv_timeout(Duration::from_secs(20)).ok().flatten()
+            }
+            None => None,
+        };
+        // Without instant replay the pipeline only existed for this recording.
+        if !s.replay_enabled || self.settings_dirty.is_some() {
+            if let Some(p) = self.pipe.take() {
+                p.stop();
+            }
+        }
+        self.report_recording(result, None);
+        if s.replay_enabled && self.pipe.is_none() {
+            self.apply_settings();
+        }
+        self.update_replay_status(&s);
+    }
+
+    fn report_recording(&self, result: Option<RecResult>, ended: Option<(String, bool)>) {
+        self.set(|st| {
+            st.state = RecState::Idle;
+            st.started = None;
+            match (result, ended) {
+                (Some((path, Ok(()), frames)), ended) => {
+                    crate::info!("saved {} ({frames} frames)", path.display());
+                    let prefix = ended.as_ref().map(|(m, _)| format!("{m} ")).unwrap_or_default();
+                    st.message = format!("{prefix}Saved {}", path.display());
+                    st.is_error = ended.map(|(_, e)| e).unwrap_or(false);
+                    st.last_file = Some(path);
+                }
+                (Some((_, Err(e), _)), _) => {
+                    crate::error!("recording failed: {e}");
+                    st.message = e;
+                    st.is_error = true;
+                }
+                (None, Some((m, e))) => {
+                    st.message = m;
+                    st.is_error = e;
+                }
+                (None, None) => {
+                    st.message = "Recording stopped.".into();
+                }
+            }
+        });
+    }
+
+    fn save_clip(&mut self) {
+        let s = self.settings();
+        let Some(p) = self.pipe.as_ref().filter(|_| s.replay_enabled) else {
+            self.set(|st| {
+                st.message = "Instant replay is off — turn it on to save clips.".into();
+                st.is_error = true;
+            });
+            return;
+        };
+        if let Err(e) = check_writable(&s.output_dir) {
+            self.set(|st| {
+                st.message = e;
+                st.is_error = true;
+            });
+            return;
+        }
+        let path = unique_path(&s.output_dir, "Clip");
+        let _ = p.hub.send(HubMsg::SaveClip { path, secs: s.replay_secs });
+        self.set(|st| st.saving_clip = true);
+    }
+
+    fn clip_done(&mut self, r: Res<(PathBuf, f64)>) {
+        let sound = self.settings().clip_sound;
+        match r {
+            Ok((path, secs)) => {
+                if sound {
+                    beep(true);
+                }
+                self.set(|st| {
+                    st.saving_clip = false;
+                    st.message = format!("Clip saved ({secs:.0} s): {}", path.display());
+                    st.is_error = false;
+                    st.last_file = Some(path);
+                });
+            }
+            Err(e) => {
+                crate::error!("clip failed: {e}");
+                if sound {
+                    beep(false);
+                }
+                self.set(|st| {
+                    st.saving_clip = false;
+                    st.message = format!("Clip failed: {e}");
+                    st.is_error = true;
+                });
+            }
         }
     }
+
+    /// Live stats, and teardown when a worker ended the pipeline (error, window closed).
+    fn poll_pipeline(&mut self) {
+        let Some(p) = &self.pipe else { return };
+        let frames = p.shared.frames.load(Ordering::Relaxed);
+        let dropped = p.shared.dropped.load(Ordering::Relaxed);
+        let buffered = p.shared.buffered_ms.load(Ordering::Relaxed) as f32 / 1000.0;
+        let notice = p.shared.notice.lock().ok().and_then(|mut n| n.take());
+        let failed = p.shared.stop.load(Ordering::SeqCst);
+        // Stats change constantly: store them quietly (the UI polls while it
+        // shows them) and only wake the UI for a new notice.
+        let wake = notice.is_some();
+        if let Ok(mut st) = self.status.lock() {
+            st.frames = frames;
+            st.dropped = dropped;
+            st.replay_buffered = buffered;
+            if let Some(n) = notice {
+                st.message = n;
+            }
+        }
+        if wake {
+            (self.notify)();
+        }
+        if !failed {
+            if self.retries > 0 && frames > 0 && buffered > 30.0 {
+                self.retries = 0; // healthy again
+            }
+            return;
+        }
+        let p = self.pipe.take().unwrap();
+        let ended = p.shared.ended.lock().ok().and_then(|g| g.clone());
+        let rec = if self.recording {
+            self.recording = false;
+            let (tx, rx) = mpsc::channel();
+            let _ = p.hub.send(HubMsg::StopRecording(tx));
+            rx.recv_timeout(Duration::from_secs(20)).ok().flatten()
+        } else {
+            None
+        };
+        p.stop();
+        self.report_recording(rec, ended.clone());
+        // Device loss etc.: retry instant replay a few times. A closed window is final.
+        let s = self.settings();
+        if s.replay_enabled && ended.map(|(_, e)| e).unwrap_or(true) && self.retries < 3 {
+            self.retries += 1;
+            self.retry_at = Some(Instant::now() + Duration::from_secs(3));
+        }
+        self.update_replay_status(&s);
+    }
+}
+
+fn label(hotkey: &str) -> String {
+    hotkey.replace("Key", "")
+}
+
+fn beep(ok: bool) {
+    use windows::Win32::System::Diagnostics::Debug::MessageBeep;
+    use windows::Win32::UI::WindowsAndMessaging::{MB_ICONASTERISK, MB_ICONHAND};
     unsafe {
-        let _ = MFShutdown();
+        let _ = MessageBeep(if ok { MB_ICONASTERISK } else { MB_ICONHAND });
     }
-}
-
-fn set_status(status: &Mutex<Status>, notify: &Notify, f: impl FnOnce(&mut Status)) {
-    if let Ok(mut s) = status.lock() {
-        f(&mut s);
-    }
-    notify();
-}
-
-pub struct Recording {
-    shared: Arc<RecShared>,
-    capture: Option<JoinHandle<()>>,
-    audio: Option<JoinHandle<()>>,
-    encoder_thread: Option<JoinHandle<Res<()>>>,
-    pub path: PathBuf,
-    pub encoder: String,
-    pub size: (u32, u32),
-    excluded_self: bool,
 }
 
 fn resolve_target(sel: &SourceSel) -> Res<Target> {
@@ -308,46 +590,50 @@ fn check_writable(dir: &PathBuf) -> Res<()> {
     Ok(())
 }
 
-impl Recording {
-    pub fn start(s: &Settings) -> Res<Recording> {
+/// Capture + encode threads feeding the packet hub.
+pub struct Pipeline {
+    shared: Arc<RecShared>,
+    hub: Sender<HubMsg>,
+    capture: Option<JoinHandle<()>>,
+    audio: Option<JoinHandle<()>>,
+    venc: Option<JoinHandle<()>>,
+    hub_thread: Option<JoinHandle<()>>,
+    cfg: PipeCfg,
+    t0: i64,
+    excluded_self: bool,
+    pub encoder: String,
+    pub size: (u32, u32),
+}
+
+impl Pipeline {
+    fn start(s: &Settings, events: Sender<Command>) -> Res<Pipeline> {
         if !capture::is_supported() {
             return Err("Screen capture (Windows.Graphics.Capture) is not supported on this system.".into());
         }
         let target = resolve_target(&s.source)?;
-        check_writable(&s.output_dir)?;
-        let path = unique_path(&s.output_dir);
-
         let gpu = Gpu::new()?;
         let item = capture::create_item(target)?;
         let src = item.Size().ctx("capture source size")?;
         let (w, h) = capture::output_size(src.Width, src.Height, s.height);
         let audio = s.system_audio || s.microphone;
         crate::info!(
-            "start: source {:?} {}x{} -> {}x{} @{}fps {}kbps preset={:?} audio(sys={},mic={}) cursor={} gpu=\"{}\"",
+            "pipeline: source {:?} {}x{} -> {}x{} @{}fps {}kbps preset={:?} audio(sys={},mic={}) cursor={} gpu=\"{}\"",
             target, src.Width, src.Height, w, h, s.fps, s.effective_kbps(), s.preset, s.system_audio, s.microphone, s.show_cursor, gpu.adapter
         );
 
-        let cfg = EncoderConfig {
-            path: path.clone(),
+        let venc = VideoEncoder::new(&gpu, &VencConfig { width: w, height: h, fps: s.fps, kbps: s.effective_kbps(), preset: s.preset })?;
+        let encoder = format!("{} ({})", venc.name, if venc.hardware { "hardware" } else { "software" });
+        crate::info!("encoder selected: {encoder}");
+        let aenc = if audio { Some(AacEncoder::new()?) } else { None };
+        let formats = Formats {
             width: w,
             height: h,
             fps: s.fps,
             kbps: s.effective_kbps(),
-            preset: s.preset,
-            audio,
+            video_header: Vec::new(),
+            audio: aenc.as_ref().map(|a| a.user_data.clone()),
         };
-        let encoder = Encoder::new(&cfg, &gpu)?;
-        let encoder_name = format!("{} ({})", encoder.name, if encoder.hardware { "hardware" } else { "software" });
-        crate::info!("encoder selected: {encoder_name}");
-
-        let capturer = match Capturer::new(&gpu, item, s.show_cursor, w, h, s.fps) {
-            Ok(c) => c,
-            Err(e) => {
-                drop(encoder);
-                let _ = std::fs::remove_file(&path);
-                return Err(e);
-            }
-        };
+        let capturer = Capturer::new(&gpu, item, s.show_cursor, w, h, s.fps)?;
 
         // Keep our own window out of display captures.
         let mut excluded_self = false;
@@ -357,116 +643,118 @@ impl Recording {
         }
 
         let shared = Arc::new(RecShared::default());
-        // Bounded: if the encoder falls behind, video frames are dropped, memory doesn't grow.
-        let (tx, rx) = mpsc::sync_channel::<EncMsg>(8);
+        // Bounded: if the encoder falls behind, frames are dropped; memory doesn't grow.
+        let (frame_tx, frame_rx) = mpsc::sync_channel::<SendBox<windows::Win32::Media::MediaFoundation::IMFSample>>(4);
+        let (hub_tx, hub_rx) = mpsc::channel::<HubMsg>();
         let t0 = qpc_100ns();
+        let keep = if s.replay_enabled { s.replay_secs } else { 0 };
 
-        let enc = SendBox(encoder);
         let sh = shared.clone();
-        let encoder_thread = std::thread::Builder::new()
+        let hub_thread = std::thread::Builder::new()
+            .name("swift-hub".into())
+            .spawn(move || replay::run(hub_rx, formats, keep, events, sh))
+            .map_err(|e| format!("Cannot start thread: {e}"))?;
+
+        let (venc, sh, htx) = (SendBox(venc), shared.clone(), hub_tx.clone());
+        let venc_thread = std::thread::Builder::new()
             .name("swift-encoder".into())
             .spawn(move || {
                 crate::util::com_init_mta();
-                let enc = enc;
-                enc.0.run(rx, sh)
+                let venc = venc;
+                venc.0.run(frame_rx, htx, sh)
             })
-            .map_err(|e| format!("Cannot start encoder thread: {e}"))?;
+            .map_err(|e| format!("Cannot start thread: {e}"))?;
 
-        let audio_thread = if audio {
-            let (sh, tx) = (shared.clone(), tx.clone());
-            let (sys, mic) = (s.system_audio, s.microphone);
-            std::thread::Builder::new()
-                .name("swift-audio".into())
-                .spawn(move || crate::audio::run(sys, mic, t0, sh, tx))
-                .ok()
-        } else {
-            None
+        let audio_thread = match aenc {
+            Some(a) => {
+                let (a, sh, htx) = (SendBox(a), shared.clone(), hub_tx.clone());
+                let (sys, mic) = (s.system_audio, s.microphone);
+                std::thread::Builder::new()
+                    .name("swift-audio".into())
+                    .spawn(move || {
+                        let a = a;
+                        crate::audio::run(sys, mic, t0, sh, a.0, htx)
+                    })
+                    .ok()
+            }
+            None => None,
         };
 
-        let cap = SendBox(capturer);
-        let sh = shared.clone();
+        let (cap, sh) = (SendBox(capturer), shared.clone());
         let capture_thread = std::thread::Builder::new()
             .name("swift-capture".into())
             .spawn(move || {
                 crate::util::com_init_mta();
                 let cap = cap;
-                cap.0.run(t0, sh, tx)
+                cap.0.run(t0, sh, frame_tx)
             })
             .ok();
         if capture_thread.is_none() {
             shared.finish("Cannot start capture thread", true);
         }
 
-        Ok(Recording {
+        Ok(Pipeline {
             shared,
+            hub: hub_tx,
             capture: capture_thread,
             audio: audio_thread,
-            encoder_thread: Some(encoder_thread),
-            path,
-            encoder: encoder_name,
-            size: (w, h),
+            venc: Some(venc_thread),
+            hub_thread: Some(hub_thread),
+            cfg: PipeCfg::from(s),
+            t0,
             excluded_self,
+            encoder,
+            size: (w, h),
         })
     }
 
-    /// Stops all threads and finalizes the MP4.
-    /// Returns (path, reason it ended by itself, finalize result, (frames, dropped)).
-    pub fn stop(mut self) -> (PathBuf, Option<(String, bool)>, Res<()>, (u64, u64)) {
+    /// Stops all threads (encoders drain first, so nothing is lost).
+    fn stop(mut self) {
         self.shared.stop.store(true, Ordering::SeqCst);
-        if let Some(t) = self.capture.take() {
+        for t in [self.capture.take(), self.audio.take(), self.venc.take()].into_iter().flatten() {
             let _ = t.join();
         }
-        if let Some(t) = self.audio.take() {
+        drop(self.hub);
+        if let Some(t) = self.hub_thread.take() {
             let _ = t.join();
         }
-        let result = match self.encoder_thread.take().map(|t| t.join()) {
-            Some(Ok(r)) => r,
-            Some(Err(_)) => Err("Encoder thread crashed".into()),
-            None => Ok(()),
-        };
         if self.excluded_self {
             let own = OWN_HWND.load(Ordering::SeqCst);
             unsafe {
                 let _ = SetWindowDisplayAffinity(HWND(own as _), WDA_NONE);
             }
         }
-        let frames = self.shared.frames.load(Ordering::Relaxed);
-        let dropped = self.shared.dropped.load(Ordering::Relaxed);
-        let ended = self.shared.ended.lock().ok().and_then(|g| g.clone());
-        match &result {
-            Ok(()) => crate::info!("saved {} ({} frames, {} dropped)", self.path.display(), frames, dropped),
-            Err(e) => crate::error!("recording failed: {e}"),
-        }
-        (self.path.clone(), ended, result, (frames, dropped))
+        crate::info!(
+            "pipeline stopped ({} frames, {} dropped)",
+            self.shared.frames.load(Ordering::Relaxed),
+            self.shared.dropped.load(Ordering::Relaxed)
+        );
     }
 }
 
-/// `swift.exe --selftest [seconds] [--fps N] [--height N] [--window TITLE] [--mic] [--no-audio] [--out DIR]`
-/// Records the first display (or a window) headlessly and logs the outcome. Exit code 0 = ok.
+/// Headless test, logs the outcome (exit code 0 = ok):
+/// `swift.exe --selftest [seconds] [--clip SECS] [--fps N] [--height N]
+///            [--window TITLE] [--mic] [--no-audio] [--out DIR]`
+/// Without `--clip` it records `seconds`; with `--clip` it runs instant
+/// replay for `seconds`, then saves a clip of the last SECS seconds.
 pub fn selftest(args: &[String]) -> i32 {
     let mut s = crate::config::load();
     s.source = SourceSel::Monitor(0);
     let mut secs = 5u64;
+    let mut clip: Option<u32> = None;
     let mut i = 0;
     while i < args.len() {
+        let next = |i: &mut usize| {
+            *i += 1;
+            args.get(*i).cloned().unwrap_or_default()
+        };
         match args[i].as_str() {
-            "--fps" => {
-                i += 1;
-                s.fps = args.get(i).and_then(|v| v.parse().ok()).unwrap_or(30)
-            }
-            "--height" => {
-                i += 1;
-                s.height = args.get(i).and_then(|v| v.parse().ok()).unwrap_or(1080)
-            }
-            "--out" => {
-                i += 1;
-                if let Some(v) = args.get(i) {
-                    s.output_dir = PathBuf::from(v);
-                }
-            }
+            "--fps" => s.fps = next(&mut i).parse().unwrap_or(30),
+            "--height" => s.height = next(&mut i).parse().unwrap_or(1080),
+            "--out" => s.output_dir = PathBuf::from(next(&mut i)),
+            "--clip" => clip = next(&mut i).parse().ok(),
             "--window" => {
-                i += 1;
-                let needle = args.get(i).cloned().unwrap_or_default().to_lowercase();
+                let needle = next(&mut i).to_lowercase();
                 match crate::sources::windows().into_iter().find(|w| w.title.to_lowercase().contains(&needle)) {
                     Some(w) => s.source = SourceSel::Window { hwnd: w.hwnd, title: w.title },
                     None => {
@@ -488,33 +776,43 @@ pub fn selftest(args: &[String]) -> i32 {
         }
         i += 1;
     }
-    crate::util::com_init_mta();
-    unsafe {
-        let _ = MFStartup(MF_VERSION, MFSTARTUP_FULL);
+    s.replay_enabled = clip.is_some();
+    if let Some(c) = clip {
+        s.replay_secs = c;
+        s.clip_sound = false;
     }
-    crate::info!("selftest: recording {secs} s");
-    let code = match Recording::start(&s) {
-        Ok(r) => {
-            println!("encoder: {}", r.encoder);
-            std::thread::sleep(Duration::from_secs(secs));
-            let (path, ended, result, (frames, dropped)) = r.stop();
-            let line = format!(
-                "selftest: {:?} file={} frames={frames} dropped={dropped} ended={ended:?}",
-                result,
-                path.display()
-            );
-            println!("{line}");
-            crate::info!("{line}");
-            if result.is_ok() { 0 } else { 1 }
+    crate::info!("selftest: {secs} s, clip={clip:?}");
+    let mut ctl = Controller::spawn(s, Arc::new(|| {}));
+    let wait = |ctl: &Controller, cond: &dyn Fn(&Status) -> bool, max: u64| {
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_secs(max) {
+            if cond(&ctl.status()) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(100));
         }
-        Err(e) => {
-            println!("selftest start failed: {e}");
-            crate::error!("selftest start failed: {e}");
-            2
-        }
+        false
     };
-    unsafe {
-        let _ = MFShutdown();
-    }
-    code
+    let ok = if clip.is_some() {
+        wait(&ctl, &|st| st.replay_active || st.is_error, 10);
+        std::thread::sleep(Duration::from_secs(secs));
+        let before = ctl.status().last_file.clone();
+        ctl.send(Command::SaveClip);
+        wait(&ctl, &|st| st.last_file != before || (st.is_error && !st.saving_clip), 20) && !ctl.status().is_error
+    } else {
+        ctl.send(Command::Start);
+        wait(&ctl, &|st| st.state == RecState::Recording || st.is_error, 10);
+        std::thread::sleep(Duration::from_secs(secs));
+        ctl.send(Command::Stop);
+        wait(&ctl, &|st| st.state == RecState::Idle, 20) && !ctl.status().is_error
+    };
+    let st = ctl.status();
+    let line = format!(
+        "selftest: ok={ok} encoder=\"{}\" frames={} dropped={} buffered={:.1}s file={:?} message=\"{}\"",
+        st.encoder, st.frames, st.dropped, st.replay_buffered, st.last_file, st.message
+    );
+    println!("{line}");
+    crate::info!("{line}");
+    ctl.shutdown();
+    if ok { 0 } else { 1 }
 }

@@ -14,6 +14,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{SyncSender, TrySendError};
 
+use windows::Win32::System::Threading::AvSetMmThreadCharacteristicsW;
+use windows::core::w;
+
 use windows::Foundation::{TimeSpan, TypedEventHandler};
 use windows::Graphics::Capture::{
     Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
@@ -29,7 +32,7 @@ use windows::Win32::System::WinRT::Direct3D11::IDirect3DDxgiInterfaceAccess;
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use windows::core::{IInspectable, Interface};
 
-use crate::encoder::{EncMsg, video_media_type};
+use crate::mfutil::video_media_type;
 use crate::gpu::Gpu;
 use crate::recorder::RecShared;
 use crate::util::{Ctx, Res, SendBox, qpc_100ns};
@@ -107,7 +110,10 @@ impl Capturer {
     }
 
     /// Capture loop; returns when `shared.stop` is set or on a fatal error.
-    pub fn run(mut self, t0: i64, shared: Arc<RecShared>, tx: SyncSender<EncMsg>) {
+    pub fn run(mut self, t0: i64, shared: Arc<RecShared>, tx: SyncSender<SendBox<IMFSample>>) {
+        // Ask MMCSS to schedule this thread ahead of a busy game.
+        let mut task = 0u32;
+        let _ = unsafe { AvSetMmThreadCharacteristicsW(w!("Capture"), &mut task) };
         let interval = 10_000_000 / self.fps as i64;
         let mut next_tick = qpc_100ns();
         let mut last: Option<Direct3D11CaptureFrame> = None;
@@ -162,7 +168,7 @@ impl Capturer {
                 Ok(Some(sample)) => unsafe {
                     let _ = sample.SetSampleTime(pts);
                     let _ = sample.SetSampleDuration(interval);
-                    match tx.try_send(EncMsg::Video(SendBox(sample))) {
+                    match tx.try_send(SendBox(sample)) {
                         Ok(()) => {
                             shared.frames.fetch_add(1, Ordering::Relaxed);
                         }

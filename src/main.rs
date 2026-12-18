@@ -1,18 +1,22 @@
 //! Swift — a tiny hardware-accelerated screen recorder for Windows 10/11.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod aenc;
 mod audio;
 mod capture;
 mod config;
-mod encoder;
 mod gpu;
 mod icon_gen;
 mod log;
+mod mfutil;
+mod mux;
 mod recorder;
+mod replay;
 mod sources;
 mod tray;
 mod ui;
 mod util;
+mod venc;
 
 use eframe::egui;
 use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
@@ -50,8 +54,8 @@ fn main() {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Swift")
-            .with_inner_size([420.0, 600.0])
-            .with_min_inner_size([380.0, 540.0])
+            .with_inner_size([440.0, 760.0])
+            .with_min_inner_size([400.0, 560.0])
             .with_maximize_button(false)
             .with_icon(icon),
         ..Default::default()

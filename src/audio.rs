@@ -11,7 +11,7 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::sync::mpsc::SyncSender;
+use std::sync::mpsc::Sender;
 
 use windows::Win32::Media::Audio::*;
 use windows::Win32::Media::KernelStreaming::{
@@ -20,7 +20,9 @@ use windows::Win32::Media::KernelStreaming::{
 use windows::Win32::Media::Multimedia::KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
 
-use crate::encoder::{AUDIO_CHANNELS, AUDIO_RATE, EncMsg};
+use crate::aenc::AacEncoder;
+use crate::mfutil::{AUDIO_CHANNELS, AUDIO_RATE};
+use crate::replay::HubMsg;
 use crate::recorder::RecShared;
 use crate::util::{Ctx, Res, qpc_100ns};
 
@@ -198,8 +200,11 @@ impl Source {
 }
 
 /// Audio thread body.
-pub fn run(system: bool, mic: bool, t0: i64, shared: Arc<RecShared>, tx: SyncSender<EncMsg>) {
+pub fn run(system: bool, mic: bool, t0: i64, shared: Arc<RecShared>, mut aac: AacEncoder, hub: Sender<HubMsg>) {
     crate::util::com_init_mta();
+    let mut task = 0u32;
+    let _ = unsafe { windows::Win32::System::Threading::AvSetMmThreadCharacteristicsW(windows::core::w!("Audio"), &mut task) };
+    let mut packets = Vec::new();
     let mut sources: Vec<Source> = Vec::new();
     match unsafe { CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) } {
         Ok(en) => {
@@ -264,12 +269,19 @@ pub fn run(system: bool, mic: bool, t0: i64, shared: Arc<RecShared>, tx: SyncSen
             let pcm: Vec<i16> = mix.iter().map(|v| (v.clamp(-1.0, 1.0) * 32767.0) as i16).collect();
             let time = to_100ns(out_pos);
             let duration = to_100ns(target) - time;
-            if tx.send(EncMsg::Audio { pcm, time, duration }).is_err() {
+            if let Err(e) = aac.encode(&pcm, time, duration, &mut packets) {
+                shared.finish(&e, true);
+                break;
+            }
+            if !send_all(&hub, &mut packets) {
                 break;
             }
             out_pos = target;
         }
         if stopping {
+            if aac.flush(&mut packets).is_ok() {
+                send_all(&hub, &mut packets);
+            }
             break;
         }
     }
@@ -278,4 +290,13 @@ pub fn run(system: bool, mic: bool, t0: i64, shared: Arc<RecShared>, tx: SyncSen
             let _ = s.client.Stop();
         }
     }
+}
+
+fn send_all(hub: &Sender<HubMsg>, packets: &mut Vec<crate::mfutil::Packet>) -> bool {
+    for p in packets.drain(..) {
+        if hub.send(HubMsg::Packet(p)).is_err() {
+            return false;
+        }
+    }
+    true
 }
