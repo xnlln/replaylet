@@ -2,20 +2,16 @@
 //!  * the replay ring (last N seconds kept in RAM, compressed), and
 //!  * the active recording file, if any.
 //!
-//! The ring is one contiguous, pre-sized byte buffer plus a small index, so a
-//! long session doesn't churn thousands of heap allocations, and its memory
-//! stays flat. It is trimmed at keyframes: it always holds the keyframe at or
-//! before "now − N s", so a clip is never shorter than asked.
-//! Saving a clip copies the needed packets out and writes the MP4 on its own
-//! thread, so encoding never stalls.
+//! Producers append directly to reusable pages. Clip snapshots share those
+//! pages, so neither disk IO nor copying an entire clip holds the ring lock.
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Receiver, Sender};
 
-use crate::mfutil::{AAC_BYTES_PER_SEC, Formats, Packet, param_sets};
+use crate::mfutil::{Formats, Packet, param_sets};
 use crate::mux::Muxer;
 use crate::recorder::{Command, RecShared};
 use crate::util::Res;
@@ -29,7 +25,7 @@ pub enum HubMsg {
     StartRecording { path: PathBuf, from: i64 },
     StopRecording(Sender<Option<RecResult>>),
     SaveClip { path: PathBuf, secs: u32 },
-    /// How many seconds the ring keeps (0 = replay off: keep a minimal ring).
+    /// How many seconds the ring keeps (0 = replay off).
     SetKeep(u32),
 }
 
@@ -41,72 +37,26 @@ struct Meta {
     key: bool,
     time: i64,
     duration: i64,
-    /// Absolute byte position (monotonic; position in `buf` is `off % cap`).
+    /// Absolute byte position in the encoded stream.
     off: u64,
     len: u32,
 }
 
+const PAGE: usize = 256 * 1024;
+
+#[derive(Clone, Default)]
 struct Ring {
-    buf: Vec<u8>,
-    start: u64,
+    pages: VecDeque<Arc<Vec<u8>>>,
+    first_page: u64,
     end: u64,
     meta: VecDeque<Meta>,
-    /// Sequence number of `meta[0]`.
     base_seq: u64,
-    /// Sequence numbers of video keyframes still in the ring.
     keys: VecDeque<u64>,
     newest_video: i64,
 }
 
 impl Ring {
-    fn new(cap: usize) -> Ring {
-        Ring {
-            buf: vec![0; cap.max(1 << 20)],
-            start: 0,
-            end: 0,
-            meta: VecDeque::new(),
-            base_seq: 0,
-            keys: VecDeque::new(),
-            newest_video: 0,
-        }
-    }
-
-    fn used(&self) -> usize {
-        (self.end - self.start) as usize
-    }
-
-    fn copy_in(buf: &mut [u8], abs: u64, data: &[u8]) {
-        let pos = (abs % buf.len() as u64) as usize;
-        let first = (buf.len() - pos).min(data.len());
-        buf[pos..pos + first].copy_from_slice(&data[..first]);
-        buf[..data.len() - first].copy_from_slice(&data[first..]);
-    }
-
-    fn copy_out(buf: &[u8], abs: u64, len: usize) -> Vec<u8> {
-        let pos = (abs % buf.len() as u64) as usize;
-        let first = (buf.len() - pos).min(len);
-        let mut v = Vec::with_capacity(len);
-        v.extend_from_slice(&buf[pos..pos + first]);
-        v.extend_from_slice(&buf[..len - first]);
-        v
-    }
-
-    /// Re-lays the stored bytes into a buffer of `cap` bytes.
-    fn resize(&mut self, cap: usize) {
-        let cap = cap.max(self.used()).max(1 << 20);
-        let data = Self::copy_out(&self.buf, self.start, self.used());
-        let mut nb = vec![0u8; cap];
-        Self::copy_in(&mut nb, self.start, &data);
-        self.buf = nb;
-        crate::info!("replay buffer resized to {} MB", cap >> 20);
-    }
-
-    fn push(&mut self, p: &Packet) {
-        if self.used() + p.data.len() > self.buf.len() {
-            // Bitrate spike beyond the estimate: grow (rare).
-            self.resize((self.used() + p.data.len()) * 3 / 2);
-        }
-        Self::copy_in(&mut self.buf, self.end, &p.data);
+    fn push(&mut self, p: &Packet, mut data: &[u8], spare: &mut Vec<Arc<Vec<u8>>>) {
         if p.video {
             self.newest_video = p.time;
             if p.key {
@@ -114,14 +64,25 @@ impl Ring {
             }
         }
         self.meta.push_back(Meta {
-            video: p.video,
-            key: p.key,
-            time: p.time,
-            duration: p.duration,
-            off: self.end,
-            len: p.data.len() as u32,
+            video: p.video, key: p.key, time: p.time, duration: p.duration,
+            off: self.end, len: data.len() as u32,
         });
-        self.end += p.data.len() as u64;
+        while !data.is_empty() {
+            let offset = (self.end % PAGE as u64) as usize;
+            if offset == 0 {
+                self.pages.push_back(spare.pop().unwrap_or_else(|| Arc::new(Vec::with_capacity(PAGE))));
+            }
+            // Only the unfinished tail can need a copy during a clip save.
+            let page = Arc::make_mut(self.pages.back_mut().unwrap());
+            if page.capacity() < PAGE {
+                // Vec::clone only preserves the length of the shared tail.
+                page.reserve_exact(PAGE - offset);
+            }
+            let n = data.len().min(PAGE - offset);
+            page.extend_from_slice(&data[..n]);
+            self.end += n as u64;
+            data = &data[n..];
+        }
     }
 
     fn meta_at(&self, seq: u64) -> &Meta {
@@ -130,16 +91,24 @@ impl Ring {
 
     /// Drops everything before the newest keyframe that is at or before
     /// `newest − keep`, so that keyframe stays the oldest thing kept.
-    fn trim(&mut self, keep_secs: u32) {
+    fn trim(&mut self, keep_secs: u32, spare: &mut Vec<Arc<Vec<u8>>>) {
         let cutoff = self.newest_video - keep_secs as i64 * SEC;
         while self.keys.len() >= 2 && self.meta_at(self.keys[1]).time <= cutoff {
             self.keys.pop_front();
             let keep_from = self.keys[0];
             while self.base_seq < keep_from {
-                if let Some(m) = self.meta.pop_front() {
-                    self.start = m.off + m.len as u64;
-                }
+                self.meta.pop_front();
                 self.base_seq += 1;
+            }
+        }
+        let first = self.meta.front().map_or(self.end, |m| m.off) / PAGE as u64;
+        while self.first_page < first {
+            let mut page = self.pages.pop_front().unwrap();
+            self.first_page += 1;
+            // Cache up to 2 MiB of expired pages for the next GOP.
+            if spare.len() < 8 && let Some(bytes) = Arc::get_mut(&mut page) {
+                bytes.clear();
+                spare.push(page);
             }
         }
     }
@@ -149,18 +118,26 @@ impl Ring {
     }
 
     fn packet(&self, m: &Meta) -> Packet {
+        let mut data = Vec::with_capacity(m.len as usize);
+        while data.len() < m.len as usize {
+            let off = m.off + data.len() as u64;
+            let page = &self.pages[(off / PAGE as u64 - self.first_page) as usize];
+            let start = (off % PAGE as u64) as usize;
+            let n = (PAGE - start).min(m.len as usize - data.len());
+            data.extend_from_slice(&page[start..start + n]);
+        }
         Packet {
             video: m.video,
             key: m.key,
             time: m.time,
             duration: m.duration,
-            data: Self::copy_out(&self.buf, m.off, m.len as usize),
+            data,
         }
     }
 
     /// Packets for a clip of the last `secs` seconds, starting on the last
     /// keyframe at or before the requested start.
-    fn clip(&self, secs: u32) -> Option<Vec<Packet>> {
+    fn clip(&self, secs: u32) -> Option<impl Iterator<Item = Packet> + '_> {
         let from = self.newest_video - secs as i64 * SEC;
         let start = self
             .keys
@@ -177,18 +154,70 @@ impl Ring {
             self.meta
                 .iter()
                 .enumerate()
-                .filter(|(i, m)| if m.video { *i >= first } else { m.time >= t0 })
-                .map(|(_, m)| self.packet(m))
-                .collect(),
+                .filter(move |(i, m)| if m.video { *i >= first } else { m.time >= t0 })
+                .map(|(_, m)| self.packet(m)),
         )
     }
 }
 
-/// Ring size for `keep` seconds at this bitrate, with headroom.
-fn ring_bytes(fmt: &Formats, keep: u32) -> usize {
-    let per_sec = fmt.kbps as usize * 125 + if fmt.audio.is_some() { AAC_BYTES_PER_SEC as usize } else { 0 };
-    // keep + up to ~1.2 s to the previous keyframe + slack, ×1.3 for VBR peaks.
-    per_sec * (keep.max(1) as usize + 3) * 13 / 10
+pub struct Buffer {
+    fmt: Formats,
+    keep: u32,
+    ring: Ring,
+    spare: Vec<Arc<Vec<u8>>>,
+    recording: bool,
+}
+
+impl Buffer {
+    pub fn new(fmt: Formats, keep: u32) -> Self {
+        Self { fmt, keep, ring: Ring::default(), spare: Vec::new(), recording: false }
+    }
+
+    fn trim(&mut self, shared: &RecShared) {
+        if self.keep == 0 {
+            self.ring = Ring::default();
+            self.spare.clear();
+        } else {
+            self.ring.trim(self.keep, &mut self.spare);
+        }
+        shared.buffered_ms.store(self.ring.buffered_ms(), Ordering::Relaxed);
+        shared.ring_bytes.store(((self.ring.pages.len() + self.spare.len()) * PAGE) as u64, Ordering::Relaxed);
+    }
+}
+
+/// The writer channel carries packets only during a recording.
+#[derive(Clone)]
+pub struct Output {
+    pub buffer: Arc<Mutex<Buffer>>,
+    pub writer: Sender<HubMsg>,
+    pub shared: Arc<RecShared>,
+}
+
+impl Output {
+    // Video borrows a locked MF buffer for the duration of this call. Audio
+    // already owns its bytes and can transfer them to the writer unchanged.
+    pub fn push(&self, mut packet: Packet, video: Option<&[u8]>) {
+        let mut b = self.buffer.lock().unwrap();
+        let data = video.unwrap_or(&packet.data);
+        if packet.video && packet.key && b.fmt.video_header.is_empty()
+            && let Some(h) = param_sets(b.fmt.codec, data)
+        {
+            b.fmt.video_header = h;
+        }
+        if b.keep != 0 {
+            let Buffer { ring, spare, .. } = &mut *b;
+            ring.push(&packet, data, spare);
+            if packet.video {
+                b.trim(&self.shared);
+            }
+        }
+        if b.recording {
+            if let Some(bytes) = video {
+                packet.data = bytes.to_vec();
+            }
+            let _ = self.writer.send(HubMsg::Packet(packet));
+        }
+    }
 }
 
 struct Rec {
@@ -198,60 +227,56 @@ struct Rec {
     error: Option<String>,
 }
 
-pub fn run(rx: Receiver<HubMsg>, mut fmt: Formats, keep_secs: u32, events: Sender<Command>, shared: Arc<RecShared>) {
-    let mut keep = keep_secs;
-    let mut ring = Ring::new(ring_bytes(&fmt, keep));
+pub fn run(rx: Receiver<HubMsg>, buffer: Arc<Mutex<Buffer>>, events: Sender<Command>, shared: Arc<RecShared>) {
+    crate::util::com_init_mta();
+    let mut fmt = buffer.lock().unwrap().fmt.clone();
     let mut rec: Option<Rec> = None;
 
     for msg in rx.iter() {
         match msg {
             HubMsg::Packet(p) => {
-                if p.video && p.key && fmt.video_header.is_empty() {
-                    if let Some(h) = param_sets(fmt.codec, &p.data) {
-                        fmt.video_header = h;
-                    }
-                }
                 if let Some(r) = rec.as_mut() {
+                    if p.video && p.key && fmt.video_header.is_empty() {
+                        fmt.video_header = buffer.lock().unwrap().fmt.video_header.clone();
+                    }
                     feed(r, &p, &fmt);
                 }
-                ring.push(&p);
-                ring.trim(keep);
-                shared.buffered_ms.store(ring.buffered_ms(), Ordering::Relaxed);
             }
             HubMsg::StartRecording { path, from } => {
                 if rec.is_none() {
+                    buffer.lock().unwrap().recording = true;
                     shared.force_key.store(true, Ordering::SeqCst);
                     rec = Some(Rec { path, from, mux: None, error: None });
                 }
             }
             HubMsg::StopRecording(reply) => {
+                buffer.lock().unwrap().recording = false;
                 let _ = reply.send(rec.take().map(finish));
             }
             HubMsg::SaveClip { path, secs } => {
-                let packets = ring.clip(secs);
-                let fmt = fmt.clone();
+                let (ring, fmt) = {
+                    let b = buffer.lock().unwrap();
+                    (b.ring.clone(), b.fmt.clone())
+                };
+                let on_failure = events.clone();
                 let events = events.clone();
                 let spawn = std::thread::Builder::new().name("swift-clip".into()).spawn(move || {
+                    crate::power::eco_thread();
                     crate::util::com_init_mta();
-                    let r = match packets {
-                        Some(packets) => write_clip(&path, &fmt, &packets),
+                    let r = match ring.clip(secs) {
+                        Some(packets) => write_clip(&path, &fmt, packets),
                         None => Err("The replay buffer is still empty — try again in a moment.".into()),
                     };
                     let _ = events.send(Command::ClipDone(r));
                 });
                 if spawn.is_err() {
-                    crate::error!("could not start clip writer thread");
+                    let _ = on_failure.send(Command::ClipDone(Err("Could not start clip writer thread".into())));
                 }
             }
             HubMsg::SetKeep(s) => {
-                if s != keep {
-                    keep = s;
-                    let want = ring_bytes(&fmt, keep);
-                    // Shrink a buffer that is now far too big; growth happens on demand.
-                    if ring.buf.len() > want * 2 || ring.buf.len() < want {
-                        ring.resize(want);
-                    }
-                }
+                let mut b = buffer.lock().unwrap();
+                b.keep = s;
+                b.trim(&shared);
             }
         }
     }
@@ -299,13 +324,92 @@ fn finish(r: Rec) -> RecResult {
     }
 }
 
-fn write_clip(path: &PathBuf, fmt: &Formats, packets: &[Packet]) -> Res<(PathBuf, f64)> {
+fn write_clip(path: &PathBuf, fmt: &Formats, packets: impl Iterator<Item = Packet>) -> Res<(PathBuf, f64)> {
     let mut m = Muxer::create(path, fmt)?;
     for p in packets {
-        m.write(p)?;
+        m.write(&p)?;
     }
     let secs = m.duration_secs();
     m.finish()?;
     crate::info!("clip saved: {} ({:.1} s)", path.display(), secs);
     Ok((path.clone(), secs))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn packet(t: i64, key: bool) -> Packet {
+        Packet { time: t * SEC, duration: SEC, video: true, key, data: Vec::new() }
+    }
+
+    #[test]
+    fn snapshot_survives_page_recycling_and_split_packets() {
+        let mut ring = Ring::default();
+        let mut spare = Vec::new();
+        let a = vec![17; PAGE - 3];
+        let b = vec![26; PAGE * 2 + 10];
+        ring.push(&packet(0, true), &a, &mut spare);
+        ring.push(&packet(1, false), &b, &mut spare);
+        let snapshot = ring.clone();
+        for t in 2..80 {
+            ring.push(&packet(t, true), &a, &mut spare);
+            ring.trim(2, &mut spare);
+            assert!(ring.pages.len() <= 6);
+        }
+        let saved: Vec<_> = snapshot.clip(30).unwrap().collect();
+        assert_eq!(saved.len(), 2);
+        assert_eq!(saved[0].data, a);
+        assert_eq!(saved[1].data, b);
+        assert_eq!(ring.buffered_ms(), 2000);
+        assert!(ring.clip(2).unwrap().all(|p| p.data == a));
+    }
+
+    #[test]
+    fn keyframe_cutoff_and_late_audio() {
+        let mut ring = Ring::default();
+        let mut spare = Vec::new();
+        assert!(ring.clip(4).is_none());
+        for t in 0..10 {
+            ring.push(&packet(t, t % 3 == 0), &[t as u8], &mut spare);
+            let mut audio = packet(t - 1, true);
+            audio.video = false;
+            ring.push(&audio, &[99], &mut spare);
+            ring.trim(4, &mut spare);
+        }
+        let saved: Vec<_> = ring.clip(4).unwrap().collect();
+        assert!(saved[0].video && saved[0].key);
+        assert_eq!(saved[0].time, 3 * SEC);
+        assert!(saved.iter().all(|p| p.time >= 3 * SEC));
+        assert_eq!(saved.iter().filter(|p| !p.video).count(), 6);
+        assert_eq!(ring.clip(3).unwrap().next().unwrap().time, 6 * SEC);
+        ring.trim(1, &mut spare);
+        assert_eq!(ring.buffered_ms(), 3000);
+    }
+
+    #[test]
+    fn replay_bypasses_writer_until_recording() {
+        let fmt = Formats {
+            width: 1920, height: 1080, fps: 60, kbps: 12000,
+            codec: crate::config::Codec::H264, video_header: vec![1], audio: None,
+        };
+        let (writer, rx) = std::sync::mpsc::channel();
+        let out = Output {
+            buffer: Arc::new(Mutex::new(Buffer::new(fmt, 30))),
+            writer,
+            shared: Arc::new(RecShared::default()),
+        };
+        out.push(packet(0, true), Some(&[1, 2, 3]));
+        assert!(rx.try_recv().is_err());
+        assert_eq!(out.shared.ring_bytes.load(Ordering::Relaxed), PAGE as u64);
+        {
+            let mut b = out.buffer.lock().unwrap();
+            b.recording = true;
+            b.keep = 0;
+            b.trim(&out.shared);
+        }
+        out.push(packet(1, true), Some(&[7, 8]));
+        assert!(matches!(rx.try_recv(), Ok(HubMsg::Packet(p)) if p.data == [7, 8]));
+        assert_eq!(out.shared.ring_bytes.load(Ordering::Relaxed), 0);
+    }
 }

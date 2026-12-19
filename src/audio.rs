@@ -11,7 +11,6 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::sync::mpsc::Sender;
 
 use windows::Win32::Media::Audio::*;
 use windows::Win32::Media::KernelStreaming::{
@@ -22,7 +21,7 @@ use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
 
 use crate::aenc::AacEncoder;
 use crate::mfutil::{AUDIO_CHANNELS, AUDIO_RATE};
-use crate::replay::HubMsg;
+use crate::replay::Output;
 use crate::recorder::RecShared;
 use crate::util::{Ctx, Res, qpc_100ns};
 
@@ -170,11 +169,12 @@ fn open(device: &IMMDevice, loopback: bool, name: &'static str) -> Res<Source> {
 
 impl Source {
     /// Moves all pending packets into the track.
-    fn drain(&mut self, t0: i64, out_pos: i64) -> windows::core::Result<()> {
+    fn drain(&mut self, t0: i64, out_pos: i64) -> windows::core::Result<bool> {
+        let mut active = false;
         unsafe {
             loop {
                 if self.capture.GetNextPacketSize()? == 0 {
-                    return Ok(());
+                    return Ok(active);
                 }
                 let mut data = std::ptr::null_mut();
                 let mut frames = 0u32;
@@ -191,6 +191,7 @@ impl Source {
                     self.track.push(idx, &zeros, out_pos);
                 } else {
                     let s = std::slice::from_raw_parts(data as *const f32, n);
+                    active |= s.iter().any(|&v| v != 0.0);
                     self.track.push(idx, s, out_pos);
                 }
                 self.capture.ReleaseBuffer(frames)?;
@@ -199,8 +200,12 @@ impl Source {
     }
 }
 
+fn poll_interval_ms(mic: bool, quiet: u32) -> u64 {
+    if !mic && quiet >= 10 { 60 } else { 25 }
+}
+
 /// Audio thread body.
-pub fn run(system: bool, mic: bool, t0: i64, shared: Arc<RecShared>, mut aac: AacEncoder, hub: Sender<HubMsg>) {
+pub fn run(system: bool, mic: bool, t0: i64, shared: Arc<RecShared>, mut aac: AacEncoder, hub: Output) {
     crate::util::com_init_mta();
     let mut task = 0u32;
     let _ = unsafe { windows::Win32::System::Threading::AvSetMmThreadCharacteristicsW(windows::core::w!("Audio"), &mut task) };
@@ -244,40 +249,49 @@ pub fn run(system: bool, mic: bool, t0: i64, shared: Arc<RecShared>, mut aac: Aa
     // Even with no working source we keep emitting silence so the audio
     // track stays continuous and in sync.
     let mut out_pos: i64 = 0;
+    let mut quiet = 0u32;
+    let mut mix = Vec::new();
+    let mut pcm = Vec::new();
     loop {
         let stopping = shared.stop.load(Ordering::SeqCst);
         if !stopping {
-            // 25 ms polling (40 wakeups/s) is plenty with a 200 ms device buffer
-            // and a 100 ms mixing delay.
-            std::thread::sleep(std::time::Duration::from_millis(25));
+            // Back off after ~250 ms of quiet loopback. Stay within both
+            // the 100 ms mix delay and the 200 ms WASAPI capture buffer.
+            let ms = poll_interval_ms(mic, quiet);
+            std::thread::sleep(std::time::Duration::from_millis(ms));
         }
+        let mut active = false;
         for s in sources.iter_mut().filter(|s| !s.failed) {
-            if let Err(e) = s.drain(t0, out_pos) {
-                crate::warn!("{} stopped: {}", s.name, e.message());
-                shared.note(&format!("{} device lost; continuing without it.", s.name));
-                s.failed = true;
-                s.track = Track::default();
+            match s.drain(t0, out_pos) {
+                Ok(sound) => active |= sound,
+                Err(e) => {
+                    crate::warn!("{} stopped: {}", s.name, e.message());
+                    shared.note(&format!("{} device lost; continuing without it.", s.name));
+                    s.failed = true;
+                    s.track = Track::default();
+                }
             }
         }
+        quiet = if active { 0 } else { quiet.saturating_add(1) };
         let now = to_frames(qpc_100ns() - t0);
         let target = if stopping { now } else { now - LATENCY_FRAMES };
         // Emit in >= 20 ms chunks (or whatever is left when stopping).
         if target - out_pos >= AUDIO_RATE as i64 / 50 || (stopping && target > out_pos) {
             let n = (target - out_pos) as usize;
-            let mut mix = vec![0.0f32; n * CH];
+            mix.clear();
+            mix.resize(n * CH, 0.0f32);
             for s in sources.iter_mut() {
                 s.track.mix_into(out_pos, &mut mix);
             }
-            let pcm: Vec<i16> = mix.iter().map(|v| (v.clamp(-1.0, 1.0) * 32767.0) as i16).collect();
+            pcm.clear();
+            pcm.extend(mix.iter().map(|v| (v.clamp(-1.0, 1.0) * 32767.0) as i16));
             let time = to_100ns(out_pos);
             let duration = to_100ns(target) - time;
             if let Err(e) = aac.encode(&pcm, time, duration, &mut packets) {
                 shared.finish(&e, true);
                 break;
             }
-            if !send_all(&hub, &mut packets) {
-                break;
-            }
+            send_all(&hub, &mut packets);
             out_pos = target;
         }
         if stopping {
@@ -294,11 +308,31 @@ pub fn run(system: bool, mic: bool, t0: i64, shared: Arc<RecShared>, mut aac: Aa
     }
 }
 
-fn send_all(hub: &Sender<HubMsg>, packets: &mut Vec<crate::mfutil::Packet>) -> bool {
+fn send_all(hub: &Output, packets: &mut Vec<crate::mfutil::Packet>) {
     for p in packets.drain(..) {
-        if hub.send(HubMsg::Packet(p)).is_err() {
-            return false;
-        }
+        hub.push(p, None);
     }
-    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quiet_loopback_backs_off_within_mix_delay() {
+        assert_eq!(poll_interval_ms(false, 9), 25);
+        assert_eq!(poll_interval_ms(false, 10), 60);
+        assert_eq!(poll_interval_ms(true, 500), 25);
+        assert!(to_frames(poll_interval_ms(false, 10) as i64 * 10_000) < LATENCY_FRAMES);
+    }
+
+    #[test]
+    fn sound_after_silence_keeps_its_qpc_position() {
+        let mut track = Track::default();
+        let start = to_frames(10_000_000);
+        track.push(start, &[0.5, -0.5, 0.25, 0.25], start - 100);
+        let mut buf = [0.; 8];
+        track.mix_into(start - 2, &mut buf);
+        assert_eq!(buf, [0., 0., 0., 0., 0.5, -0.5, 0.25, 0.25]);
+    }
 }

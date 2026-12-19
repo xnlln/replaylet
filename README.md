@@ -7,7 +7,7 @@ A small, hardware-accelerated screen recorder for Windows 10/11, written in Rust
 - Video frames stay on the GPU the whole time. The CPU never touches a pixel.
 - Built to sit in the background while you game. It skips frames that didn't change, pauses itself when nobody can be playing, and the window is a separate process that only exists while it's open.
 
-Measured on a Ryzen 5 5625U (Radeon Vega iGPU), 1080p, release build:
+Historical results on a Ryzen 5 5625U (Radeon Vega iGPU), 1080p, release build. These predate the paged replay buffer. See [the new measurements](#background-performance-tests) for the current build.
 
 | | CPU (whole chip) | GPU | RAM (private) |
 |---|---|---|---|
@@ -17,7 +17,7 @@ Measured on a Ryzen 5 5625U (Radeon Vega iGPU), 1080p, release build:
 | The window, while open | ~0 when idle | — | **+87 MB**, freed when closed to the tray |
 | Before the split (one process, window open) | | | 181 MB |
 
-There were 0 dropped frames in every test run, including the in-game ones.
+Those earlier runs reported zero dropped frames, including the in-game tests.
 
 ---
 
@@ -65,9 +65,9 @@ Measured on the 5625U with Valorant running at 120–170 FPS. Swift replay ran a
 Instant Replay is **on by default**. While Swift is running, even minimized, in the tray, or behind a game, it keeps the last *N* seconds of your screen and audio, already encoded, in RAM. Press **Alt+F10** (changeable) and those seconds are saved as `Clip_YYYY-MM-DD_HH-MM-SS.mp4` in your output folder. You hear a short beep when the clip is written, which is useful in fullscreen games.
 
 - **Length:** 10 s, 15 s, 30 s (default), 1 min, 2 min or 5 min. The clip starts on the keyframe just before that point, so it is never shorter than what you asked for, and at most about 1 s longer.
-- **Cost:** the same capture and hardware encoder as recording, running all the time: about 1–2 % CPU at 1080p60 on a 5625U. RAM is the bitrate × length: about 48 MB for 30 s at 12 Mbps, or about 450 MB for 5 min (about ⅓ less with HEVC). The UI shows the estimate. The buffer is one pre-sized block of memory, so it stays flat over hours.
+- **Cost:** the same capture and hardware encoder as recording, running all the time: about 1–2 % CPU at 1080p60 on a 5625U. RAM is the bitrate × length: about 48 MB for 30 s at 12 Mbps, or about 450 MB for 5 min (about ⅓ less with HEVC). The UI shows the estimate. Swift allocates 256 KiB pages as encoded bytes arrive. Quiet scenes can use much less RAM than the estimate. The ring retains up to 2 MiB of spare pages and reuses them as old keyframes expire.
 - **Auto-pause:** replay always pauses while the screen is locked or the display is off. It can also pause on battery, or run *only while a fullscreen game is open* (both are options). While paused there is no capture and no encoding, so Swift is idle. The header shows `REPLAY PAUSED · reason`.
-- **Saving a clip is instant.** The encoded packets are already in memory. They are copied straight into the MP4 on a background thread, with no re-encode. A 30 s clip takes well under a second to save.
+- **Saving a clip is instant.** The clip writer takes a snapshot of the index and shares the encoded pages with replay. It streams packets to MP4 on a background thread without re-encoding. A 30 s clip takes well under a second to save.
 - **Clipping while recording works.** Recording and replay share one encoder, so pressing the clip key mid-recording costs nothing extra.
 - When you turn replay off, the capture pipeline only runs while you are recording, so Swift is completely idle.
 
@@ -132,6 +132,8 @@ This records display 1 for 10 seconds using your saved settings, then writes the
 
 `--selftest 20 --clip 10` tests Instant Replay instead: it runs replay for 20 s, then saves a clip of the last 10 s. Other options: `--hevc` / `--h264` and `--cfr` / `--vfr`.
 
+For a faster start with *Only while a fullscreen game is open*, set `SWIFT_PREWARM=1` before launching Swift. While waiting for a game, Swift prepares the graphics device and encoder without starting capture or opening audio. This reserves an encoder session and used about 18 MiB extra in testing, so it is off by default. Leave the variable unset to minimize paused memory. Swift rechecks the device, configuration and output size before reuse. Preparation failure falls back to normal startup.
+
 `swift.exe --probe` prints what auto-pause sees: locked, display off, on battery, and whether a fullscreen app is in front. Run it with the game in front to check that it's detected.
 
 ---
@@ -152,7 +154,7 @@ src/
   venc.rs      H.264/HEVC encoder MFT driven directly (async HW MFT on GPU textures; SW fallback)
   aenc.rs      AAC encoder MFT
   audio.rs     WASAPI loopback + mic, timestamp-aligned mixing → AAC
-  replay.rs    packet hub: contiguous replay ring (trimmed at keyframes) + active recording; writes clips
+  replay.rs    paged replay ring, clip snapshots and background recording writer
   mux.rs       MP4 writer for already-encoded packets (sink writer, passthrough)
   mfutil.rs    Media Foundation helpers (media types, samples, SPS/PPS parsing)
   sources.rs   display / window enumeration
@@ -162,18 +164,19 @@ src/
 
 **Two processes.** `swift.exe` is the **agent**: tray, hotkeys, controller and capture. It runs a plain Win32 message loop, with no UI framework and no OpenGL. The window is a second `swift.exe --ui` process that the agent starts when you open it. It talks to the agent over a named pipe that only your user account can open (ACL = your SID + SYSTEM). Closing it to the tray ends that process, which frees the ~100 MB the OpenGL driver allocates for it. The agent finalizes recordings on Quit and on Windows shutdown/log-off (`WM_ENDSESSION`).
 
-Pipeline threads: **capture → video encoder**, **audio (+ AAC)**, and the **hub**. They run while Instant Replay is on and not paused, or while a recording is active.
+The capture and video encoder threads share a bounded channel. The encoder and audio mixer append packets directly to replay. The hub handles commands and receives packets only during recording.
 
 ```
-WGC ─► capture (GPU convert) ─► H.264 MFT ─┐
-WASAPI ─► audio mixer ─► AAC MFT ──────────┼─► hub ─┬─► replay ring (last N s, in RAM)
-                                           │        └─► recording MP4 (if recording)
-                              "save clip" ─┘            clip = ring copy ─► MP4 (own thread)
+WGC → GPU convert → H.264/HEVC ─┬─→ paged ring → snapshot → MP4 clip writer
+WASAPI → mixer → AAC ───────────┘
+                 Both encoders ───→ recording queue → MP4 while recording
 ```
 
 - **Zero-copy video:** WGC hands over a BGRA texture on our D3D11 device. `VideoProcessorBlt` scales it and converts it to NV12 (BT.709, limited range), writing straight into a texture from an `IMFVideoSampleAllocatorEx` pool. That sample goes straight into the hardware encoder MFT, which shares the same device through `MFT_MESSAGE_SET_D3D_MANAGER`.
-- **Encode once, use twice:** encoded packets (H.264/HEVC with a 1 s GOP, no B-frames and low-latency mode, plus AAC) go to the hub. The hub keeps a ring of the last N seconds and also feeds the open recording file. Starting a recording asks the encoder for a keyframe, so the file starts right away. MP4s are written in passthrough mode with no re-encode.
-- **Bounded memory:** the NV12 pool is capped at 10 surfaces and the encoder input channel at 4 frames. The replay ring is one pre-sized byte buffer plus a small index (no per-frame heap allocations). It is trimmed so the keyframe at or before "now − N s" is always the oldest thing kept. If the encoder falls behind, new frames are dropped and counted ("dropped" in the UI). Memory does not grow.
+- **Replay storage.** The video encoder copies from the locked Media Foundation buffer straight into the ring. Pages grow with actual encoded data. Starting a clip shares immutable pages and copies the index. Only the last partial page may need copying on the next append. The ring trims at the latest keyframe at or before the requested start. Clip snapshots can temporarily retain expired pages. Disabling replay releases its storage.
+- **Recording.** A recording requests a keyframe and uses the same encoded packets. The MP4 writer runs outside the ring lock. The NV12 pool still allows 10 surfaces, with 4 frames in the input queue. Swift counts drops when it falls behind.
+- **Background activity.** Session changes, display and AC notifications drive auto-pause. Games-only mode uses out-of-context foreground events and shell fullscreen notifications. A two-minute timer starts on focus loss. If notifications are unavailable Swift falls back to polling. The controller sleeps without a periodic timer while paused under normal conditions. It refreshes live stats every 250 ms during capture. Swift requests EcoQoS for the tray, controller, pipe, clip writer and UI and leaves media threads alone.
+- **Diagnostics.** The log reports startup stages and process private memory. Sending `stats` to the existing agent pipe returns `frames`, `dropped`, `ring_bytes` (live and cached page capacity) and `buffered` (seconds). This keeps fast-changing values out of the normal idle UI status.
 - **Frame pacing:** WGC only delivers a frame when something on screen changed. With *Skip unchanged frames* (default), the capture thread sleeps on WGC's `FrameArrived` event and converts and encodes only new frames, capped at 30/60 fps. It re-sends the last frame every 0.5 s, and the encoder forces a keyframe if none came out for 1.2 s, so clips still start on time. With it off, the thread ticks at a constant 30/60 fps and repeats the previous frame when nothing changed.
 - **One clock for A/V sync:** video timestamps are QPC times (capture time with VFR, tick time with CFR). Audio packets are placed using WASAPI's `qpcPosition`, which is the same clock. Both are relative to the same start instant, so they cannot drift apart. Audio gaps (for example, loopback delivers nothing while nothing is playing) are filled with silence. The mixer runs 100 ms behind real time so late packets still land in the right place.
 - **Errors, not panics:** no encoder, device lost, unwritable folder, a closed window, or a missing audio device all show up in the status line. Where possible the file is still finalized.
@@ -188,7 +191,7 @@ WASAPI ─► audio mixer ─► AAC MFT ──────────┼─►
 - **Microphone off and system audio on by default.** Both use the current *default* devices. There is no device picker.
 - **UI renderer:** eframe with `glow` (OpenGL), the smallest eframe backend. Its RAM use (~100 MB) is mostly the AMD OpenGL driver, which is why the window is its own process.
 - **Single instance:** launching Swift again opens the window, or brings it to the front.
-- **Audio polling every 25 ms** (40 wakeups/s instead of 100). The device buffer is 200 ms and mixing runs 100 ms behind, so nothing is lost. Event-driven WASAPI would wake *more* often while game audio plays (every 10 ms).
+- **Audio polling.** Active audio and microphone capture use 25 ms polls. After ten silent loopback polls, Swift backs off to 60 ms and returns to 25 ms when audio resumes. The 200 ms device buffer and 100 ms mixing delay remain unchanged. Audio timestamps still use QPC.
 - **Low-latency encoder mode is on.** It made no measurable difference to video-engine load on the Vega (24.3 % vs 24.5 %) and saved ~6 MB, so it stays on.
 
 ## Known limitations
@@ -209,7 +212,60 @@ WASAPI ─► audio mixer ─► AAC MFT ──────────┼─►
 
 ## What was tested, and what wasn't
 
-Everything below was built and run on a **Ryzen 5 5625U / Radeon Vega / Windows 11 Pro**, using the **GNU** toolchain, because the MSVC Build Tools weren't installed on that machine.
+### Background performance tests
+
+The new tests ran on Windows 11 with the GNU release build and AMD hardware encoding. Valorant was unavailable. For the main comparison I captured the same 1920×1080 scrolling test pattern with system audio, a 30 s H.264 replay, 12 Mbps target and 60 fps cap. I allowed about 8 s for warm-up and sampled for 15 s. CPU is process time divided by elapsed time and logical processor count. GPU percentages sum per-process Windows GPU Engine counters by type. This driver labels encode activity “Video Codec 0”. Private memory uses MiB. The short samples end before the ring fills.
+
+| Mode | Build | CPU % | 3D % | Video % | Private MiB | Hub context switches | Drops |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Constant | Before | 1.04 | 8.56 | 24.98 | 122.22 | 1,487 | 0 |
+| Constant | After | 0.95 | 6.34 | 23.28 | 94.36 | 0 | 0 |
+| Variable | Before | 0.96 | 5.42 | 19.26 | 122.85 | 1,336 | 0 |
+| Variable | After | 0.81 | 5.37 | 20.48 | 89.10 | 0 | 0 |
+
+These final paired runs were made with compilation stopped. The clearest gains were lower private memory during fill and fewer thread handoffs. CPU and GPU results varied across runs. In particular, variable-rate video-engine utilization rose in this pair. The 144 Hz display and VFR pacing yielded roughly 50 encoded fps on the moving scene. A 60 fps cap does not guarantee 60 new frames every second.
+
+#### Replay stability
+
+The longer run ended early by request after 37 complete minutes. VFR replay stayed active for every minute sample. The last sample showed **112,516 frames and zero drops**. After the initial fill, the 30 s H.264 ring stayed between 38.5 and 40.0 MiB. Private memory rose from 99.6 to 102.0 MiB, with 757–769 handles and 19–23 threads. The test used a synthetic window and system audio. A two-hour soak, a competitive game, real lock/unlock, AC transitions, display power changes and Windows 10 were not verified in this round.
+
+#### Where the work went
+
+Windows denied the WPR CPU session (0xc5585011). I sampled per-thread cycle counts and context switches instead. In a 15 s full-motion CFR baseline the named encoder, audio, capture and hub threads used 1,110, 553, 505 and 59 million cycles respectively. An unnamed worker used 1,153 million. The data cannot attribute driver work or identify lock contention. The hub switched contexts 1,489 times before direct ingestion and zero times afterward. With replay disabled the idle controller went from 81 switches to zero in 15 s.
+
+The following development comparisons used a mostly offscreen, low-bitrate test window. These samples isolate changes and do not predict gameplay performance. The first five rows are successive CFR builds or settings. CPU and GPU load fluctuated, including during idle-priority builds. Small differences are inconclusive.
+
+| Trial | CPU % | 3D % | Video % | Private MiB | Drops |
+|---|---:|---:|---:|---:|---:|
+| Instrumented baseline | 0.82 | 12.10 | 22.50 | 122.33 | 0 |
+| Direct paged replay and event-driven controller | 1.08 | 8.39 | 23.84 | 60.79 | 0 |
+| Plus adaptive audio | 1.08 | 11.52 | 22.93 | 60.87 | 0 |
+| Plus EcoQoS | 0.57 | 11.30 | 22.96 | 61.22 | 0 |
+| ARGB32 via GPU texture copy, H.264 | 1.24 | 26.89 | 23.71 | 86.50 | 0 |
+| NV12 maximum 6 instead of 10, baseline CFR | 0.61 | 11.60 | 22.55 | 122.46 | 0 |
+| Original WGC pool and interval, VFR | 0.99 | 8.86 | 19.14 | 122.52 | 0 |
+| Two WGC frames, VFR | 0.87 | 8.82 | 19.11 | 122.72 | 0 |
+| Full target interval, VFR | 0.95 | 8.01 | 17.94 | 122.52 | 0 |
+
+- Both AMD encoders advertised NV12 and ARGB32, and rejected RGB32. H.264 ARGB32 kept limited-range BT.709 tags but raised 3D load sharply. The HEVC experiment reported device loss and exited. Both experiments were removed. The regular NV12 HEVC path passed afterward.
+- The smaller pools did not measurably reduce private memory. The stricter WGC interval produced 1,120 frames vs 1,189 over similar runs. Swift retains 3 WGC buffers, 4 initial and up to 10 NV12 surfaces, and the existing 90% interval request where supported. CFR skips the unused frame notification. Dirty-only rendering would need a way to reconstruct complete frames after skipping updates.
+- In one cold start private memory went from 3.1 MiB to 16.4 after D3D, 23.5 after encoder setup, 24.4 after audio and 35.9 after WGC and the allocator. These are process snapshots, not GPU residency. D3D took 80 ms, encoder setup 236 ms (167 ms activation), StartCapture 1.4 ms and the first video processor call 22 ms.
+- In a controlled games-only wait followed by a recording request, prewarming reduced the time from pipeline initialization to capture pacing from 341 to 54 ms. Private memory while waiting went from 2.75 to 20.57 MiB, thread count from 9 to 18, and both recordings had zero drops. This measured startup latency. The effect on game frame times is unknown.
+- A full-motion trial at below-normal process priority reported 0.56% CPU, 10.85% 3D, 23.30% video, 94.84 MiB and zero drops vs 1.24%, 11.06%, 23.36%, 94.77 MiB and zero drops at normal priority. CPU varied considerably between runs. The default priority remains unchanged without game frame-time evidence.
+- An experimental foreground-window location subscription caused 12,411 main-thread context switches in 15 s. Switching to shell fullscreen notifications plus foreground events reduced that to zero in the sample. The full-motion games-only run changed from 1.10% CPU, 6.87% 3D, 23.30% video and 95.08 MiB to 0.98%, 8.96%, 24.62% and 100.98 MiB. The second run dropped 2 frames vs 0. A separate concurrent capture/build run dropped one frame, and an early four-second layered-window stress run on an intermediate build dropped 33. Changes in GPU clocks and competing work limit comparisons.
+- System audio was active. The adaptive backoff and timestamp placement passed unit tests. Theoretical silent polls fall from 40 to about 17 per second. Silent endpoint power savings and UI power use were not measured.
+
+#### Functional tests
+
+Six unit tests cover page reuse during a snapshot, keyframe selection and late audio, recording-only packet delivery, grace timing, audio backoff and sound after silence. Release tests covered AMD H.264 CFR and HEVC VFR clips, static VFR, silent-track omission at 720p30, software H.264, saving a 30.32 s clip during recording, shortening replay to 5 s, disabling and restarting replay and quitting during recording. Reducing the duration dropped allocated ring pages from 45.25 to 9.75 MiB, then to zero when disabled. The final recording on quit lasted 4.00 s.
+
+Every generated MP4 was checked with ffprobe, FFmpeg decode to null and stream-copy remux. Video started on keyframes with BT.709 limited range and packet timestamps increased within each stream. AAC tracks were 48 kHz stereo. The mixer and AAC pipeline can leave a short audio tail difference (up to about 0.2 s in these files). Long-term perceptual sync was not tested. The GNU release build and MSVC release type-check passed. Clippy still reports style warnings.
+
+The final games-only event change was checked with the agent running. The MP4 suite preceded that event-only change. It did not exercise the UI or actual game focus transitions.
+
+### Earlier validation
+
+The following results are from the earlier build on the **Ryzen 5 5625U / Radeon Vega / Windows 11 Pro** with the GNU toolchain.
 
 **Tested and working:**
 

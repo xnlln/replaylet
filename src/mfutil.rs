@@ -170,12 +170,17 @@ pub fn sample_from_bytes(data: &[u8], time: i64, duration: i64) -> Res<IMFSample
 
 /// Copies the payload of an MF sample.
 pub fn sample_bytes(s: &IMFSample) -> Res<Vec<u8>> {
+    with_sample_bytes(s, |data| data.to_vec())
+}
+
+/// The slice cannot escape the lock or outlive the sample.
+pub fn with_sample_bytes<T>(s: &IMFSample, f: impl FnOnce(&[u8]) -> T) -> Res<T> {
     unsafe {
         let buf = s.ConvertToContiguousBuffer().ctx("ConvertToContiguousBuffer")?;
         let mut p = std::ptr::null_mut();
         let mut len = 0u32;
         buf.Lock(&mut p, None, Some(&mut len)).ctx("buffer lock")?;
-        let v = std::slice::from_raw_parts(p, len as usize).to_vec();
+        let v = f(if len == 0 { &[] } else { std::slice::from_raw_parts(p, len as usize) });
         let _ = buf.Unlock();
         Ok(v)
     }

@@ -40,6 +40,7 @@ enum AgentMsg {
 
 struct Agent {
     ctl: Controller,
+    notifications: crate::power::Notifications,
     tray: Option<Tray>,
     hk: Option<GlobalHotKeyManager>,
     registered: Vec<HotKey>,
@@ -86,6 +87,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         return LRESULT(0);
     }
     match msg {
+        crate::power::SHELL_NOTIFY => {
+            if wp.0 == windows::Win32::UI::Shell::ABN_FULLSCREENAPP as usize {
+                crate::power::foreground_changed();
+            }
+            return LRESULT(0);
+        }
+        windows::Win32::UI::WindowsAndMessaging::WM_WTSSESSION_CHANGE => {
+            crate::power::changed();
+            return LRESULT(0);
+        }
         // Graceful close request (e.g. `taskkill` without /F, installers).
         WM_CLOSE => {
             unsafe { PostQuitMessage(0) };
@@ -145,6 +156,8 @@ pub fn run(open_ui: bool) {
     let (tx, rx) = mpsc::channel::<AgentMsg>();
     let settings = config::load();
 
+    crate::power::eco_thread();
+    let games = settings.replay_enabled && settings.replay_games_only;
     let txn = tx.clone();
     let ctl = Controller::spawn(
         settings,
@@ -153,6 +166,8 @@ pub fn run(open_ui: bool) {
             wake();
         }),
     );
+
+    let notifications = crate::power::Notifications::new(hwnd, ctl.sender(), games);
 
     // Hotkeys: straight to the controller (no main-thread hop, minimal latency).
     let rec_id = Arc::new(AtomicU32::new(0));
@@ -196,10 +211,16 @@ pub fn run(open_ui: bool) {
         let (status, settings, ctl_tx, info, tx) = (ctl.status.clone(), ctl.settings.clone(), ctl.sender(), info.clone(), tx.clone());
         let tx2 = tx.clone();
         let _ = std::thread::Builder::new().name("swift-ipc".into()).spawn(move || {
+            crate::power::eco_thread();
             ipc::serve(
                 move |req| {
                     let (verb, rest) = req.split_once(' ').unwrap_or((req, ""));
                     match verb {
+                        "stats" => {
+                            let st = status.lock().unwrap_or_else(|e| e.into_inner());
+                            format!("frames={} dropped={} ring_bytes={} buffered={:.3}",
+                                st.frames, st.dropped, st.ring_bytes, st.replay_buffered)
+                        }
                         "status" => {
                             let st = status.lock().map(|s| s.clone()).unwrap_or_default();
                             let mut i = info.lock().unwrap_or_else(|e| e.into_inner());
@@ -263,6 +284,7 @@ pub fn run(open_ui: bool) {
 
     let mut agent = Agent {
         ctl,
+        notifications,
         tray,
         hk,
         registered: Vec::new(),
@@ -345,6 +367,7 @@ impl Agent {
                 if self.hotkeys_on && (old.hotkey != new.hotkey || old.clip_hotkey != new.clip_hotkey) {
                     self.register_hotkeys();
                 }
+                self.notifications.watch_games(new.replay_enabled && new.replay_games_only);
                 self.ctl.send(Command::SettingsChanged);
                 self.update_tray();
                 "ok".into()

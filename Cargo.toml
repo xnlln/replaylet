@@ -51,6 +51,8 @@ features = [
     "Win32_System_WinRT",
     "Win32_System_WinRT_Direct3D11",
     "Win32_System_WinRT_Graphics_Capture",
+    "Win32_UI_Accessibility",
+    "Win32_System_ProcessStatus",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ]

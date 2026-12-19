@@ -119,7 +119,14 @@ impl Capturer {
             crate::info!("capture border cannot be disabled on this Windows build: {}", e.message());
         }
         // Windows 11 24H2+: don't let the compositor copy frames faster than we use them.
-        let _ = session.SetMinUpdateInterval(TimeSpan { Duration: 10_000_000 / fps as i64 * 9 / 10 });
+        // Leave room for refresh quantization. The capture loop enforces the
+        // final cap. A full interval lost frames on a 144 Hz desktop.
+        let interval = 10_000_000 / fps as i64 * 9 / 10;
+        if let Err(e) = session.SetMinUpdateInterval(TimeSpan { Duration: interval }) {
+            crate::info!("WGC frame rate limit unavailable: {}", e.message());
+        }
+        // Keep WGC's complete frames. Dirty-only rendering would require
+        // reconstructing skipped regions before encoding or repeating a frame.
 
         let closed = Arc::new(AtomicBool::new(false));
         let c = closed.clone();
@@ -130,18 +137,21 @@ impl Capturer {
         .ctx("capture item Closed handler")?;
 
         let frame_event = Arc::new(Event(unsafe { CreateEventW(None, false, false, None) }.ctx("capture event")?));
-        let ev = frame_event.clone();
-        let arrived_token = pool
-            .FrameArrived(&TypedEventHandler::<Direct3D11CaptureFramePool, IInspectable>::new(move |_, _| {
-                unsafe {
-                    let _ = SetEvent(ev.0);
-                }
+        // CFR always wakes on its own clock and never waits for this event.
+        let arrived_token = if vfr {
+            let ev = frame_event.clone();
+            pool.FrameArrived(&TypedEventHandler::<Direct3D11CaptureFramePool, IInspectable>::new(move |_, _| {
+                unsafe { let _ = SetEvent(ev.0); }
                 Ok(())
-            }))
-            .ok();
+            })).ok()
+        } else {
+            None
+        };
 
         let conv = Converter::new(gpu, out_w, out_h, fps)?;
+        let start = qpc_100ns();
         session.StartCapture().ctx("Could not start capture")?;
+        crate::info!("startup StartCapture: {:.2} ms", (qpc_100ns() - start) as f64 / 10_000.);
         Ok(Capturer { item, pool, session, closed, pool_size: size, conv, fps, vfr, frame_event, arrived_token })
     }
 
@@ -559,7 +569,11 @@ impl Converter {
                 pInputSurfaceRight: ManuallyDrop::new(None),
                 ppFutureSurfacesRight: std::ptr::null_mut(),
             };
+            let start = if self.frame_no == 0 { qpc_100ns() } else { 0 };
             let r = vc.VideoProcessorBlt(&vp.processor, &out_view, self.frame_no, std::slice::from_ref(&stream));
+            if self.frame_no == 0 {
+                crate::info!("startup first VideoProcessorBlt: {:.2} ms", (qpc_100ns() - start) as f64 / 10_000.);
+            }
             ManuallyDrop::drop(&mut stream.pInputSurface);
             ManuallyDrop::drop(&mut stream.pInputSurfaceRight);
             r

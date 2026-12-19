@@ -8,7 +8,7 @@
 use std::mem::ManuallyDrop;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Media::MediaFoundation::*;
@@ -17,9 +17,9 @@ use windows::core::Interface;
 
 use crate::config::{Codec, Preset};
 use crate::gpu::Gpu;
-use crate::mfutil::{self, Packet, codec_subtype, enum_mfts, get_string, sample_bytes, video_media_type};
+use crate::mfutil::{self, Packet, codec_subtype, enum_mfts, get_string, with_sample_bytes, video_media_type};
 use crate::recorder::RecShared;
-use crate::replay::HubMsg;
+use crate::replay::Output;
 use crate::util::{Ctx, Res, SendBox, describe_error};
 
 pub struct VencConfig {
@@ -119,7 +119,10 @@ impl VideoEncoder {
                 (None, None) => format!("Microsoft {} software encoder", codec.short()),
             };
 
+            let start = Instant::now();
             let mft: IMFTransform = act.ActivateObject().ctx("Could not load the H.264 encoder")?;
+            crate::info!("startup MFT activation: {:.2} ms", start.elapsed().as_secs_f64() * 1000.);
+            let init = Instant::now();
             let ta = mft.GetAttributes().ok();
             let is_async = ta.as_ref().map(|t| t.GetUINT32(&MF_TRANSFORM_ASYNC).unwrap_or(0) != 0).unwrap_or(false);
             if is_async {
@@ -187,6 +190,7 @@ impl VideoEncoder {
             mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0).ctx("start of stream")?;
             let events = if is_async { Some(mft.cast::<IMFMediaEventGenerator>().ctx("encoder events")?) } else { None };
 
+            crate::info!("startup encoder configuration + begin streaming: {:.2} ms", init.elapsed().as_secs_f64() * 1000.);
             Ok(VideoEncoder {
                 mft,
                 events,
@@ -208,7 +212,7 @@ impl VideoEncoder {
     }
 
     /// Encoder thread body. Ends when the frame channel closes (after draining).
-    pub fn run(mut self, rx: Receiver<SendBox<IMFSample>>, hub: Sender<HubMsg>, shared: Arc<RecShared>) {
+    pub fn run(mut self, rx: Receiver<SendBox<IMFSample>>, hub: Output, shared: Arc<RecShared>) {
         let r = if self.events.is_some() { self.run_async(&rx, &hub, &shared) } else { self.run_sync(&rx, &hub, &shared) };
         if let Err(e) = r {
             shared.finish(&e, true);
@@ -218,7 +222,7 @@ impl VideoEncoder {
         }
     }
 
-    fn run_async(&mut self, rx: &Receiver<SendBox<IMFSample>>, hub: &Sender<HubMsg>, shared: &RecShared) -> Res<()> {
+    fn run_async(&mut self, rx: &Receiver<SendBox<IMFSample>>, hub: &Output, shared: &RecShared) -> Res<()> {
         let ev = self.events.clone().unwrap();
         let mut draining: Option<Instant> = None;
         loop {
@@ -256,7 +260,7 @@ impl VideoEncoder {
         }
     }
 
-    fn run_sync(&mut self, rx: &Receiver<SendBox<IMFSample>>, hub: &Sender<HubMsg>, shared: &RecShared) -> Res<()> {
+    fn run_sync(&mut self, rx: &Receiver<SendBox<IMFSample>>, hub: &Output, shared: &RecShared) -> Res<()> {
         for s in rx.iter() {
             self.feed(s.0, shared)?;
             while self.pull(hub)? {}
@@ -300,7 +304,7 @@ impl VideoEncoder {
     }
 
     /// Pulls one output; returns false when the encoder needs more input.
-    fn pull(&mut self, hub: &Sender<HubMsg>) -> Res<bool> {
+    fn pull(&mut self, hub: &Output) -> Res<bool> {
         unsafe {
             let provided = if self.provides_samples {
                 None
@@ -331,18 +335,17 @@ impl VideoEncoder {
                 Err(e) => return Err(describe_error("Video encoding failed", &e)),
             }
             let Some(s) = sample else { return Ok(true) };
-            let data = sample_bytes(&s)?;
             let p = Packet {
                 video: true,
                 key: s.GetUINT32(&MFSampleExtension_CleanPoint).unwrap_or(0) != 0,
                 time: s.GetSampleTime().unwrap_or(0),
                 duration: s.GetSampleDuration().unwrap_or(self.interval),
-                data,
+                data: Vec::new(),
             };
             if p.key {
                 self.last_key = p.time;
             }
-            let _ = hub.send(HubMsg::Packet(p));
+            with_sample_bytes(&s, |data| hub.push(p, Some(data)))?;
             Ok(true)
         }
     }

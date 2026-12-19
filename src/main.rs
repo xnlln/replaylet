@@ -32,6 +32,7 @@ fn main() {
         // The window process: separate from the agent so its memory is freed
         // whenever the window is closed to the tray.
         log::init("ui", false);
+        power::eco_ui();
         ui::run_ui();
         return;
     }
