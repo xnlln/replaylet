@@ -34,7 +34,7 @@ impl Muxer {
             let writer = MFCreateSinkWriterFromURL(&HSTRING::from(path.as_os_str()), None, &a)
                 .ctx("Cannot create the output file (is the folder writable?)")?;
 
-            let vt = mfutil::h264_type(f)?;
+            let vt = mfutil::video_out_type(f)?;
             let video = writer.AddStream(&vt).ctx("MP4 video stream")?;
             writer.SetInputMediaType(video, &vt, None).ctx("MP4 video passthrough")?;
 

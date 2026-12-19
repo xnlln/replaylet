@@ -36,6 +36,34 @@ impl Preset {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Codec {
+    H264,
+    Hevc,
+}
+
+impl Codec {
+    pub const ALL: [Codec; 2] = [Codec::H264, Codec::Hevc];
+    pub fn label(self) -> &'static str {
+        match self {
+            Codec::H264 => "H.264 (plays everywhere)",
+            Codec::Hevc => "HEVC / H.265 (≈35% smaller)",
+        }
+    }
+    pub fn short(self) -> &'static str {
+        match self {
+            Codec::H264 => "H.264",
+            Codec::Hevc => "HEVC",
+        }
+    }
+    fn key(self) -> &'static str {
+        match self {
+            Codec::H264 => "h264",
+            Codec::Hevc => "hevc",
+        }
+    }
+}
+
 /// What to capture. Windows are not persisted (handles change every run).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SourceSel {
@@ -68,6 +96,14 @@ pub struct Settings {
     pub clip_hotkey: String,
     /// Play a sound when a clip is saved (useful in fullscreen games).
     pub clip_sound: bool,
+    pub codec: Codec,
+    /// Variable frame rate: skip frames when the screen did not change.
+    pub vfr: bool,
+    /// Pause instant replay while on battery power.
+    pub pause_on_battery: bool,
+    /// Run instant replay only while a fullscreen app/game is in front
+    /// (and for 2 minutes after it leaves, so alt-tab doesn't drop the buffer).
+    pub replay_games_only: bool,
 }
 
 impl Default for Settings {
@@ -88,6 +124,10 @@ impl Default for Settings {
             replay_secs: 30,
             clip_hotkey: "Alt+F10".into(),
             clip_sound: true,
+            codec: Codec::H264,
+            vfr: true,
+            pause_on_battery: false,
+            replay_games_only: false,
         }
     }
 }
@@ -114,7 +154,9 @@ pub fn recommended_kbps(height: u32, fps: u32) -> u32 {
 impl Settings {
     pub fn effective_kbps(&self) -> u32 {
         if self.bitrate_kbps == 0 {
-            recommended_kbps(self.height, self.fps)
+            let k = recommended_kbps(self.height, self.fps);
+            // HEVC reaches the same quality at roughly 2/3 of the H.264 bitrate.
+            if self.codec == Codec::Hevc { k * 2 / 3 } else { k }
         } else {
             self.bitrate_kbps.clamp(500, 100_000)
         }
@@ -131,10 +173,17 @@ pub fn config_path() -> PathBuf {
 }
 
 pub fn load() -> Settings {
+    match std::fs::read_to_string(config_path()) {
+        Ok(text) => from_text(&text),
+        Err(_) => Settings::default(),
+    }
+}
+
+/// Parses the ini format. Also used over IPC, where a window source is
+/// passed as `window_hwnd` / `window_title`.
+pub fn from_text(text: &str) -> Settings {
     let mut s = Settings::default();
-    let Ok(text) = std::fs::read_to_string(config_path()) else {
-        return s;
-    };
+    let mut win: (Option<isize>, String) = (None, String::new());
     for line in text.lines() {
         let Some((k, v)) = line.split_once('=') else { continue };
         let (k, v) = (k.trim(), v.trim());
@@ -161,23 +210,39 @@ pub fn load() -> Settings {
             "replay_secs" => s.replay_secs = v.parse::<u32>().unwrap_or(30).clamp(5, 600),
             "clip_hotkey" => s.clip_hotkey = v.to_string(),
             "clip_sound" => s.clip_sound = b,
+            "codec" => s.codec = Codec::ALL.into_iter().find(|c| c.key() == v).unwrap_or(Codec::H264),
+            "vfr" => s.vfr = b,
+            "pause_on_battery" => s.pause_on_battery = b,
+            "replay_games_only" => s.replay_games_only = b,
+            "window_hwnd" => win.0 = v.parse().ok(),
+            "window_title" => win.1 = v.to_string(),
             _ => {}
         }
+    }
+    if let (Some(hwnd), title) = win {
+        s.source = SourceSel::Window { hwnd, title };
     }
     s
 }
 
 pub fn save(s: &Settings) -> std::io::Result<()> {
+    std::fs::write(config_path(), to_text(s, false))
+}
+
+/// Serializes settings; `with_window` adds the (non-persistent) window source.
+pub fn to_text(s: &Settings, with_window: bool) -> String {
     let monitor = match s.source {
         SourceSel::Monitor(i) => i,
         SourceSel::Window { .. } => 0,
     };
-    let text = format!(
-        "# Swift screen recorder settings\nmonitor={monitor}\nheight={}\nfps={}\nbitrate_kbps={}\npreset={}\nsystem_audio={}\nmicrophone={}\nshow_cursor={}\noutput_dir={}\nhotkey={}\nminimize_to_tray={}\nreplay_enabled={}\nreplay_secs={}\nclip_hotkey={}\nclip_sound={}\n",
+    let mut t = format!(
+        "# Swift screen recorder settings\nmonitor={monitor}\nheight={}\nfps={}\nbitrate_kbps={}\npreset={}\ncodec={}\nvfr={}\nsystem_audio={}\nmicrophone={}\nshow_cursor={}\noutput_dir={}\nhotkey={}\nminimize_to_tray={}\nreplay_enabled={}\nreplay_secs={}\nclip_hotkey={}\nclip_sound={}\npause_on_battery={}\nreplay_games_only={}\n",
         s.height,
         s.fps,
         s.bitrate_kbps,
         s.preset.key(),
+        s.codec.key(),
+        s.vfr as u8,
         s.system_audio as u8,
         s.microphone as u8,
         s.show_cursor as u8,
@@ -188,6 +253,11 @@ pub fn save(s: &Settings) -> std::io::Result<()> {
         s.replay_secs,
         s.clip_hotkey,
         s.clip_sound as u8,
+        s.pause_on_battery as u8,
+        s.replay_games_only as u8,
     );
-    std::fs::write(config_path(), text)
+    if let (true, SourceSel::Window { hwnd, title }) = (with_window, &s.source) {
+        t.push_str(&format!("window_hwnd={hwnd}\nwindow_title={}\n", title.replace(['\n', '\r'], " ")));
+    }
+    t
 }

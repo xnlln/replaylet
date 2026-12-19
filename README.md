@@ -3,19 +3,21 @@
 A small, hardware-accelerated screen recorder for Windows 10/11, written in Rust with egui, with a gaming-style **Instant Replay**: press a hotkey to save the last 10 s, 30 s, 1 min, and so on, as an MP4 clip.
 
 - Builds to a single `swift.exe` (about 6 MB). It needs no runtime installs: no WebView2, no .NET, no FFmpeg DLLs. Everything it uses ships with Windows.
-- Captures with **Windows.Graphics.Capture**. Scaling and BGRA→NV12 conversion run on the **D3D11 video processor**. Encoding uses the **Media Foundation H.264 hardware encoder** (AMD AMF on Radeon). Audio is captured with **WASAPI** and encoded to AAC. Video and audio go into one MP4.
+- Captures with **Windows.Graphics.Capture**. Scaling and BGRA→NV12 conversion run on the **D3D11 video processor**. Encoding uses the **Media Foundation H.264 or HEVC hardware encoder** (AMD AMF on Radeon). Audio is captured with **WASAPI** and encoded to AAC. Video and audio go into one MP4.
 - Video frames stay on the GPU the whole time. The CPU never touches a pixel.
+- Built to sit in the background while you game. It skips frames that didn't change, pauses itself when nobody can be playing, and the window is a separate process that only exists while it's open.
 
 Measured on a Ryzen 5 5625U (Radeon Vega iGPU), 1080p, release build:
 
-| | CPU (whole chip) | RAM (working set) |
-|---|---|---|
-| Idle, window open | ~0.02 % | ~100 MB (mostly the AMD OpenGL driver used by the UI) |
-| Recording 1080p30 + system audio | ~0.7 % (~9 % of one core) | ~60 MB headless / ~100 MB with UI |
-| Recording 1080p60 + system audio | ~1.0 % (~12 % of one core) | ~70 MB headless |
-| Instant Replay on (30 s @ 1080p60) + system audio | ~1.1 % (~13 % of one core) | ~60 MB working set, ~175 MB private (the replay buffer is ~48 MB of it) |
+| | CPU (whole chip) | GPU | RAM (private) |
+|---|---|---|---|
+| Replay 30 s @ 1080p60, static desktop (before VFR) | ~1.0 % | 3D 7 %, video 47 % | — |
+| Same, *Skip unchanged frames* on | ≈0 when nothing moves (14 frames in 6 s instead of 360) | ≈0 | — |
+| Replay 30 s @ 1080p60 while **Valorant** runs | ~2.3–2.6 % (~30 % of one core) | 3D ~3 %, video ~24 % | agent **123 MB** (≈64 MB of it is the pre-sized replay buffer) |
+| The window, while open | ~0 when idle | — | **+87 MB**, freed when closed to the tray |
+| Before the split (one process, window open) | | | 181 MB |
 
-There were 0 dropped frames in every test run.
+There were 0 dropped frames in every test run, including the in-game ones.
 
 ---
 
@@ -47,12 +49,24 @@ The result is `target\release\swift.exe`. Copy it anywhere; it is the whole app.
 
 Release profile: `opt-level=3`, `lto="fat"`, `codegen-units=1`, `panic="abort"`, `strip=true`, and `windows_subsystem="windows"`, so no console window appears.
 
+## Swift and gaming (tested with Valorant)
+
+Measured on the 5625U with Valorant running at 120–170 FPS. Swift replay ran at 1080p60 with 0 dropped frames. Valorant's own stats overlay was readable in the saved clip.
+
+- **Valorant / Vanguard:** Swift doesn't inject into or hook the game. It uses the same Windows capture API as the Xbox Game Bar and OBS's display/window capture, so it's anti-cheat friendly. Global hotkeys use the standard `RegisterHotKey` and work in-game.
+- **Use "Windowed Fullscreen"** if a clip ever comes out black. Valorant's "Fullscreen" mode normally captures fine on Windows 11, but borderless never fails.
+- **Starting capture causes one ~100–250 ms hitch** in the game: Windows reconfigures the compositor. Swift therefore starts capture once and doesn't stop and restart it mid-match. With *Only while a fullscreen game is open*, capture starts when the game window appears (usually in the lobby) and keeps running for 2 minutes after you alt-tab away.
+- **iGPU sharing:** on a Vega iGPU, Swift's color conversion shares the GPU with the game (~3–7 % of the 3D engine), while encoding runs on the separate video engine. If you're GPU-bound, **720p** or **30 fps** replay roughly halves Swift's share.
+- **AMD Software (Adrenalin)** has its own Instant Replay with default hotkeys such as Ctrl+Shift+S. Don't run both. If a key is taken, Swift shows *"… is already used by another app"*.
+- Pick a clip key the game doesn't use. A key Swift registers globally is swallowed and won't reach the game.
+
 ## Instant Replay (clipping)
 
 Instant Replay is **on by default**. While Swift is running, even minimized, in the tray, or behind a game, it keeps the last *N* seconds of your screen and audio, already encoded, in RAM. Press **Alt+F10** (changeable) and those seconds are saved as `Clip_YYYY-MM-DD_HH-MM-SS.mp4` in your output folder. You hear a short beep when the clip is written, which is useful in fullscreen games.
 
 - **Length:** 10 s, 15 s, 30 s (default), 1 min, 2 min or 5 min. The clip starts on the keyframe just before that point, so it is never shorter than what you asked for, and at most about 1 s longer.
-- **Cost:** the same capture and hardware encoder as recording, running all the time: about 1 % CPU at 1080p60 on a 5625U. RAM is the bitrate × length: about 48 MB for 30 s at 12 Mbps, or about 450 MB for 5 min. The UI shows the estimate.
+- **Cost:** the same capture and hardware encoder as recording, running all the time: about 1–2 % CPU at 1080p60 on a 5625U. RAM is the bitrate × length: about 48 MB for 30 s at 12 Mbps, or about 450 MB for 5 min (about ⅓ less with HEVC). The UI shows the estimate. The buffer is one pre-sized block of memory, so it stays flat over hours.
+- **Auto-pause:** replay always pauses while the screen is locked or the display is off. It can also pause on battery, or run *only while a fullscreen game is open* (both are options). While paused there is no capture and no encoding, so Swift is idle. The header shows `REPLAY PAUSED · reason`.
 - **Saving a clip is instant.** The encoded packets are already in memory. They are copied straight into the MP4 on a background thread, with no re-encode. A 30 s clip takes well under a second to save.
 - **Clipping while recording works.** Recording and replay share one encoder, so pressing the clip key mid-recording costs nothing extra.
 - When you turn replay off, the capture pipeline only runs while you are recording, so Swift is completely idle.
@@ -66,7 +80,7 @@ Click **Change…** next to *Save clip key* or *Record key*, then press the comb
 - **Use borderless / windowed fullscreen.** Windows.Graphics.Capture records what the desktop compositor shows. Most modern games use flip-model presentation even in "fullscreen", which works. Old games that use true *exclusive* fullscreen may record as black. Switch those games to borderless.
 - **Capture a display, not the game window**, if the game recreates its window when you change modes or resolution.
 - Swift's capture and encode threads ask Windows for multimedia scheduling (MMCSS "Capture" / "Audio"). They also try to raise their GPU scheduling priority. That only works when Swift runs as administrator; the log says whether it worked. This helps when the game pushes the CPU/GPU to 100 %.
-- **Battery:** Instant Replay keeps the GPU's video encoder busy all the time. On battery, turn it off when you don't need it.
+- **Battery:** Instant Replay keeps the GPU's video encoder busy while it runs. Use *Pause on battery power* or *Only while a fullscreen game is open*.
 - While replay is capturing a display, Swift's own window is hidden from **all** screen capture, including Discord and Teams screen share. It shows as black there. That is what keeps it out of your clips.
 
 ## Using it
@@ -76,28 +90,33 @@ Click **Change…** next to *Save clip key* or *Record key*, then press the comb
 | **Source** | A display, or a single window. Click the box or **Refresh** to re-list windows. |
 | **Resolution** | 1080p (default) or 720p (output height) |
 | **Frame rate** | 30 fps (default) or 60 fps |
+| **Codec** | **H.264** (default; plays everywhere) or **HEVC/H.265**: same quality at about ⅔ the bitrate, so smaller files and less replay RAM. Playing HEVC on Windows needs the free *HEVC Video Extensions*, and some apps (e.g. Discord previews) don't show it. If HEVC isn't available, Swift falls back to H.264 and says so. |
 | **Encoder preset** | Performance / Balanced (default) / Quality. Maps to the encoder's quality-vs-speed setting. |
-| **Bitrate** | **Auto** (default): 8 Mbps @1080p30, 12 Mbps @1080p60, 5 Mbps @720p30, 7.5 Mbps @720p60. Untick for a manual slider (1–50 Mbps). |
+| **Bitrate** | **Auto** (default): 8 Mbps @1080p30, 12 Mbps @1080p60, 5 Mbps @720p30, 7.5 Mbps @720p60 (HEVC: ⅔ of that). Untick for a manual slider (1–50 Mbps). |
+| **Skip unchanged frames** | On by default. When nothing on screen changes, nothing is converted or encoded; Swift waits for Windows' "new frame" signal and re-sends the last frame only twice a second. A static 6 s screen produced 14 frames instead of 360. Games change every frame, so this mostly saves power on the desktop and in menus. Files get a variable frame rate; turn this off if your video editor has trouble with that. |
 | **Audio** | System audio (loopback of the default output device) and/or Microphone (default capture device), mixed into one AAC track (48 kHz stereo, 192 kbps) |
 | **Show cursor** | Include the mouse pointer |
 | **Instant replay** | On/off and length (10 s – 5 min). See above. |
+| **Run** | *Only while a fullscreen game is open* and *Pause on battery power* (both off by default). Replay always pauses while the screen is locked or off. |
 | **Save clip key** | Global hotkey that saves the replay buffer. Default **Alt+F10**. |
 | **Clip sound** | Beep when a clip is saved (or a different sound if saving failed). |
 | **Record key** | Global start/stop recording key. Default **F9**. |
 | **Save to** | Output folder (default `Videos\Swift`) for both recordings (`Recording_YYYY-MM-DD_HH-MM-SS.mp4`) and clips (`Clip_…`). |
-| **Hide to tray / Minimize to tray** | Tray icon: left-click shows the window; the right-click menu has Start/Stop recording, Save replay clip, Show, Quit. The icon's ring turns red while recording. |
+| **Hide to tray / Close / minimize to tray** | Closes the window and keeps Swift running in the tray. This frees the ~100 MB the window uses. Tray icon: left-click shows the window; the right-click menu has Start/Stop recording, Save replay clip, Show, Quit. The icon's ring turns red while recording. |
 
 Capture settings (source, resolution, fps, bitrate, audio, cursor) are locked while recording. If replay is running, changing them restarts the replay buffer a moment later, which empties it. The header shows a green dot and `REPLAY 30/30 s` while the buffer is running and full.
 
 While recording, the window shows a blinking red dot, a `REC HH:MM:SS` timer, the frame count and the number of dropped frames. The status line at the bottom shows which encoder is in use and any errors.
 
-Closing the window, or choosing Quit from the tray, while recording stops the recording and **finalizes the MP4 before exiting**.
+Closing the window (with *Close / minimize to tray* off), choosing Quit from the tray, or **shutting down / logging off Windows** while recording stops the recording and **finalizes the MP4 before exiting**.
+
+`swift.exe --background` starts Swift in the tray without opening the window, which is handy for a shortcut in `shell:startup`.
 
 Settings are saved to `%APPDATA%\Swift\swift.ini`. If a `swift.ini` exists next to the exe, that file is used instead (portable mode). The log is at `%APPDATA%\Swift\swift.log`.
 
 ## How to confirm hardware encoding is active
 
-1. Swift's status line shows **`Encoder: AMDh264Encoder (hardware)`** (the name comes from the driver) once replay or a recording is running. The same line is in `%APPDATA%\Swift\swift.log` as `encoder selected: …`.
+1. Swift's status line shows **`Encoder: AMDh264Encoder (H.264, hardware)`** (or `AMDh265Encoder (HEVC, hardware)`) (the name comes from the driver) once replay or a recording is running. The same line is in `%APPDATA%\Swift\swift.log` as `encoder selected: …`.
 2. **Task Manager → Performance → GPU 0**: set one of the graphs to **Video Encode**. It rises while recording. The 3D graph moves a little too; that is the video processor doing the scaling and color conversion.
 3. In Task Manager's **Details** tab, `swift.exe` should sit at about 0–2 % CPU while recording.
 
@@ -111,7 +130,9 @@ To compare against software encoding, start Swift with `SWIFT_FORCE_SOFTWARE=1` 
 
 This records display 1 for 10 seconds using your saved settings, then writes the result (encoder, frames, dropped frames, file path) to `%APPDATA%\Swift\swift.log`. Options: `--fps 60`, `--height 720`, `--window "part of a window title"`, `--mic`, `--no-audio`, `--out C:\some\folder`. The exit code is 0 on success.
 
-`--selftest 20 --clip 10` tests Instant Replay instead: it runs replay for 20 s, then saves a clip of the last 10 s.
+`--selftest 20 --clip 10` tests Instant Replay instead: it runs replay for 20 s, then saves a clip of the last 10 s. Other options: `--hevc` / `--h264` and `--cfr` / `--vfr`.
+
+`swift.exe --probe` prints what auto-pause sees: locked, display off, on battery, and whether a fullscreen app is in front. Run it with the game in front to check that it's detected.
 
 ---
 
@@ -119,16 +140,19 @@ This records display 1 for 10 seconds using your saved settings, then writes the
 
 ```
 src/
-  main.rs      entry point, single-instance guard, eframe window
-  ui.rs        egui UI, hotkey capture (idle = no repaints; 2–4 Hz only while a timer is shown)
+  main.rs      entry point: agent (default), window (--ui), --selftest, --probe; single instance
+  agent.rs     background process: Win32 message loop, tray, global hotkeys, controller, UI pipe
+  ipc.rs       agent <-> window protocol over a user-only named pipe
+  ui.rs        the window process (egui); repaints only on input or a status change
   tray.rs      tray icon + menu (tray-icon / muda)
-  recorder.rs  controller thread (commands from UI / hotkeys / tray), pipeline lifecycle, --selftest
+  recorder.rs  controller thread: pipeline lifecycle, recording, clips, auto-pause, --selftest
+  power.rs     lock / display-off / battery / fullscreen-game detection
   gpu.rs       one D3D11 device (video support, multithread-protected) + MF DXGI device manager
   capture.rs   WGC frame pool → D3D11 video processor (scale + BGRA→NV12) → pooled NV12 MF samples
-  venc.rs      H.264 encoder MFT driven directly (async HW MFT on GPU textures; SW fallback)
+  venc.rs      H.264/HEVC encoder MFT driven directly (async HW MFT on GPU textures; SW fallback)
   aenc.rs      AAC encoder MFT
   audio.rs     WASAPI loopback + mic, timestamp-aligned mixing → AAC
-  replay.rs    packet hub: replay ring buffer + active recording; writes clips
+  replay.rs    packet hub: contiguous replay ring (trimmed at keyframes) + active recording; writes clips
   mux.rs       MP4 writer for already-encoded packets (sink writer, passthrough)
   mfutil.rs    Media Foundation helpers (media types, samples, SPS/PPS parsing)
   sources.rs   display / window enumeration
@@ -136,7 +160,9 @@ src/
   log.rs, util.rs, icon_gen.rs (procedural icon, also used by build.rs to make the .ico)
 ```
 
-Pipeline threads: **capture → video encoder**, **audio (+ AAC)**, and the **hub**. They run while Instant Replay is on or a recording is active. On top of those are the long-lived **controller** thread and the UI thread.
+**Two processes.** `swift.exe` is the **agent**: tray, hotkeys, controller and capture. It runs a plain Win32 message loop, with no UI framework and no OpenGL. The window is a second `swift.exe --ui` process that the agent starts when you open it. It talks to the agent over a named pipe that only your user account can open (ACL = your SID + SYSTEM). Closing it to the tray ends that process, which frees the ~100 MB the OpenGL driver allocates for it. The agent finalizes recordings on Quit and on Windows shutdown/log-off (`WM_ENDSESSION`).
+
+Pipeline threads: **capture → video encoder**, **audio (+ AAC)**, and the **hub**. They run while Instant Replay is on and not paused, or while a recording is active.
 
 ```
 WGC ─► capture (GPU convert) ─► H.264 MFT ─┐
@@ -146,10 +172,10 @@ WASAPI ─► audio mixer ─► AAC MFT ──────────┼─►
 ```
 
 - **Zero-copy video:** WGC hands over a BGRA texture on our D3D11 device. `VideoProcessorBlt` scales it and converts it to NV12 (BT.709, limited range), writing straight into a texture from an `IMFVideoSampleAllocatorEx` pool. That sample goes straight into the hardware encoder MFT, which shares the same device through `MFT_MESSAGE_SET_D3D_MANAGER`.
-- **Encode once, use twice:** encoded packets (H.264 with a 1 s GOP and no B-frames, and AAC) go to the hub. The hub keeps a ring of the last N seconds and also feeds the open recording file. Starting a recording asks the encoder for a keyframe, so the file starts right away. MP4s are written in passthrough mode with no re-encode.
-- **Bounded memory:** the NV12 pool is capped at 10 surfaces and the encoder input channel at 4 frames. The replay ring holds N + ~3 s of compressed data. If the encoder falls behind, new frames are dropped and counted ("dropped" in the UI). Memory does not grow.
-- **Constant frame rate:** the capture thread ticks at 30/60 fps. On each tick it takes the newest WGC frame, or re-sends the previous one if nothing on screen changed. WGC only delivers frames when something changes; this keeps the MP4 at a steady 30/60 fps.
-- **One clock for A/V sync:** video timestamps are tick times on the QPC clock. Audio packets are placed using WASAPI's `qpcPosition`, which is the same clock. Both are relative to the same start instant, so they cannot drift apart. Audio gaps (for example, loopback delivers nothing while nothing is playing) are filled with silence. The mixer runs 100 ms behind real time so late packets still land in the right place.
+- **Encode once, use twice:** encoded packets (H.264/HEVC with a 1 s GOP, no B-frames and low-latency mode, plus AAC) go to the hub. The hub keeps a ring of the last N seconds and also feeds the open recording file. Starting a recording asks the encoder for a keyframe, so the file starts right away. MP4s are written in passthrough mode with no re-encode.
+- **Bounded memory:** the NV12 pool is capped at 10 surfaces and the encoder input channel at 4 frames. The replay ring is one pre-sized byte buffer plus a small index (no per-frame heap allocations). It is trimmed so the keyframe at or before "now − N s" is always the oldest thing kept. If the encoder falls behind, new frames are dropped and counted ("dropped" in the UI). Memory does not grow.
+- **Frame pacing:** WGC only delivers a frame when something on screen changed. With *Skip unchanged frames* (default), the capture thread sleeps on WGC's `FrameArrived` event and converts and encodes only new frames, capped at 30/60 fps. It re-sends the last frame every 0.5 s, and the encoder forces a keyframe if none came out for 1.2 s, so clips still start on time. With it off, the thread ticks at a constant 30/60 fps and repeats the previous frame when nothing changed.
+- **One clock for A/V sync:** video timestamps are QPC times (capture time with VFR, tick time with CFR). Audio packets are placed using WASAPI's `qpcPosition`, which is the same clock. Both are relative to the same start instant, so they cannot drift apart. Audio gaps (for example, loopback delivers nothing while nothing is playing) are filled with silence. The mixer runs 100 ms behind real time so late packets still land in the right place.
 - **Errors, not panics:** no encoder, device lost, unwritable folder, a closed window, or a missing audio device all show up in the status line. Where possible the file is still finalized.
 
 ## Choices I made where the spec was open
@@ -157,11 +183,13 @@ WASAPI ─► audio mixer ─► AAC MFT ──────────┼─►
 - **`windows` crate instead of `windows-capture`.** Zero-copy needs the capture frame pool, the video processor and the MF encoder all on one D3D11 device that I create and control (video-support flag, multithread protection, MF device manager). `windows-capture` owns its own device and its encoder path copies frames through the CPU, so it didn't fit.
 - **Output size keeps the source's aspect ratio.** "1080p" means 1080 lines tall; width comes from the source, rounded to a multiple of 16 and capped at 2560. A 1920×1080 screen gives exactly 1920×1080. A 16:10 screen gives 1728×1080. If a window is resized mid-recording, the picture is letterboxed inside the original frame size.
 - **Rate control:** unconstrained VBR at the chosen average bitrate, with a keyframe every 1 s and no B-frames, so clips can start close to the requested moment. If an encoder ignores a setting, its default is used.
-- **Instant Replay defaults:** on, 30 s, Alt+F10, with a beep. Clips start on a keyframe and are therefore up to about 1 s longer than requested, never shorter. If capture fails (for example a GPU driver reset), replay retries 3 times, 3 s apart. A closed window source is not retried.
+- **Instant Replay defaults:** on, 30 s, Alt+F10, with a beep. Auto-pause on lock/display-off is always on. *Games only* and *pause on battery* are off, so nothing surprising happens on first run. Clips start on a keyframe and are therefore up to about 1 s longer than requested, never shorter. If capture fails (for example a GPU driver reset), replay retries 3 times, 3 s apart. A closed window source is not retried.
 - **Own window:** Swift never lists itself as a window source. While it is capturing a display (recording or replay) it hides its own window from all screen capture (`WDA_EXCLUDEFROMCAPTURE`, Windows 10 2004+). This also hides it from other screen-sharing apps. It is reset when capture stops.
 - **Microphone off and system audio on by default.** Both use the current *default* devices. There is no device picker.
-- **UI renderer:** eframe with `glow` (OpenGL), the smallest eframe backend. Its RAM use (~100 MB) is mostly the AMD OpenGL driver, not Swift.
-- **Single instance:** launching Swift again brings the existing window to the front.
+- **UI renderer:** eframe with `glow` (OpenGL), the smallest eframe backend. Its RAM use (~100 MB) is mostly the AMD OpenGL driver, which is why the window is its own process.
+- **Single instance:** launching Swift again opens the window, or brings it to the front.
+- **Audio polling every 25 ms** (40 wakeups/s instead of 100). The device buffer is 200 ms and mixing runs 100 ms behind, so nothing is lost. Event-driven WASAPI would wake *more* often while game audio plays (every 10 ms).
+- **Low-latency encoder mode is on.** It made no measurable difference to video-engine load on the Vega (24.3 % vs 24.5 %) and saved ~6 MB, so it stays on.
 
 ## Known limitations
 
@@ -173,7 +201,9 @@ WASAPI ─► audio mixer ─► AAC MFT ──────────┼─►
 - No pause/resume, region selection, or per-app audio capture.
 - Changing capture settings, or a window source closing, empties the replay buffer.
 - Instant Replay records the *mixed* audio. You can't, for example, save a clip without your microphone after the fact.
-- AV1 isn't offered (your encoder doesn't support it). HEVC isn't exposed in the UI.
+- AV1 isn't offered (your encoder doesn't support it).
+- *Only while a fullscreen game is open* also triggers for fullscreen videos (YouTube fullscreen, etc.). Windows reports both the same way.
+- `taskkill` without `/F` may not close the agent, because Windows delivers that request to one of its hidden helper windows. Use the tray's Quit. Windows shutdown and log-off are handled.
 
 ---
 
@@ -186,12 +216,24 @@ Everything below was built and run on a **Ryzen 5 5625U / Radeon Vega / Windows 
 - Release and debug builds (GNU). `cargo check --release --target x86_64-pc-windows-msvc` passes.
 - 1080p30, 1080p60 and 720p60 display recordings: the AMD hardware encoder was selected, 0 dropped frames. ffprobe showed H.264 High, correct frame counts and frame rate, BT.709 tags, AAC 48 kHz stereo, and video and audio both starting at ~0 s with matching durations. Files decode with no errors.
 - Instant Replay: a 10 s clip after 14 s of buffering came out 10.03 s (602 frames, with audio) and was written about 0.5 s after the request. In the GUI, a clip taken while the buffer held only 9 s saved those 8.7 s. A clip saved mid-recording (24 s), and the recording itself (10.6 s), both decode cleanly.
-- Custom hotkey capture: clicking *Change…* and pressing Ctrl+Shift+S saved that combo. Pressing it globally then saved a clip, and F9 started and stopped recording at the same time.
+- Custom hotkey capture: clicking *Change…* and pressing Ctrl+Shift+S saved that combo. Pressing it globally then saved a clip, and F9 started and stopped recording at the same time. (Tested before the window/agent split; the capture logic is unchanged and now hands the keys to the agent.)
+- **With Valorant running:** replay at 1080p60 with 0 dropped frames, and clips decode cleanly. Valorant showed 128–149 FPS while capturing (82 FPS at one moment, while the player was moving). Starting capture caused a 232 ms and a 102 ms hitch in Valorant's frame-time graph.
+- **Skip unchanged frames:** a static window gave 14 frames in 6 s (vs 360 at constant rate), with monotonic timestamps, a keyframe every ~1.5 s, and a clean remux.
+- **HEVC:** `AMDh265Encoder` selected; Main profile, `hvc1` tag; recordings and clips decode cleanly.
+- **New replay buffer:** 5 s clips in H.264 (5.1 s) and HEVC (6.0 s), with audio.
+- **Agent / window split:** status, settings, clip, start/stop and quit over the pipe. Closing the window to the tray keeps the agent running; launching `swift.exe` again reopens the window, and a third launch doesn't create a duplicate. With tray mode off, closing the window quits both processes.
+- **Shutdown:** sending the agent Windows' `WM_QUERYENDSESSION` + `WM_ENDSESSION` mid-recording finalized a valid 5.2 s MP4 in 83 ms.
+- **Games-only mode** with no game in front: replay stays paused (`waiting for a fullscreen game`), and pressing the clip key explains why.
+- Low-latency mode A/B: no measurable difference in video-engine load (24.3 % vs 24.5 %).
 - Software fallback (`SWIFT_FORCE_SOFTWARE=1`) produced a valid MP4.
 - Window source capture (960×1080 window → 640×720): correct aspect ratio, no capture border.
 - GUI: renders correctly; idle CPU ≈ 0.02 %; the global F9 hotkey starts and stops recording; closing the window mid-recording finalizes the MP4; minimize-to-tray hides the window, and it restores and repaints correctly; Swift's own window is excluded from display capture.
 
 **Not tested — please check these first:**
+
+- **Valorant detection for *Only while a fullscreen game is open*:** during testing the game was never in front. Run `swift.exe --probe` from a shortcut or terminal while Valorant is in front (or Alt+Tab back quickly); it should print `fullscreen_app=true`.
+- **Auto-pause on lock / display off / battery:** the checks use documented APIs, but the screen was never locked and the laptop never unplugged during testing.
+- **The new window**, visually: it renders black in screenshots while replay runs, because it hides itself from capture.
 
 1. **An MSVC build and link** (`cargo build --release` with the VS Build Tools), including that the icon and manifest get embedded. Right-click the exe → Properties should show the icon.
 2. **Tray icon clicks:** left-click to show, and the right-click menu (Start/Stop, Save replay clip, Show, Quit). The underlying code paths were exercised, but no actual tray clicks were made.

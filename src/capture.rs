@@ -4,17 +4,23 @@
 //!   WGC BGRA texture --VideoProcessorBlt (scale + BGRA->NV12)--> NV12 texture
 //!   from an MF sample pool --IMFSample--> encoder thread --> H.264 MFT.
 //!
-//! The capture thread ticks at the target frame rate. On every tick it takes
-//! the newest WGC frame (or re-uses the previous one when the screen did not
-//! change) so the output is constant frame rate. If the encoder falls behind,
-//! the sample pool or the bounded channel is full and the frame is dropped.
+//! Two pacing modes:
+//!  * variable frame rate (default): a frame is converted and encoded only when
+//!    the screen changed (WGC signals FrameArrived), capped at the target fps.
+//!    An unchanged screen costs ~nothing: the thread sleeps on an event and
+//!    re-sends the last frame only twice a second.
+//!  * constant frame rate: every tick sends the newest frame, or the previous
+//!    one again when nothing changed (for editors that dislike VFR).
+//! If the encoder falls behind, the sample pool or the bounded channel is full
+//! and the frame is dropped.
 
 use std::mem::ManuallyDrop;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{SyncSender, TrySendError};
 
-use windows::Win32::System::Threading::AvSetMmThreadCharacteristicsW;
+use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::System::Threading::{AvSetMmThreadCharacteristicsW, CreateEventW, SetEvent, WaitForSingleObject};
 use windows::core::w;
 
 use windows::Foundation::{TimeSpan, TypedEventHandler};
@@ -69,6 +75,22 @@ pub fn output_size(src_w: i32, src_h: i32, height: u32) -> (u32, u32) {
 
 const FMT: DirectXPixelFormat = DirectXPixelFormat::B8G8R8A8UIntNormalized;
 const POOL_BUFFERS: i32 = 3;
+/// VFR: an unchanged screen is still re-sent this often (100 ns units), so
+/// players and the 1 s keyframe cadence stay regular.
+const HEARTBEAT: i64 = 5_000_000;
+
+/// Auto-reset Win32 event shared with the FrameArrived callback. Closed when
+/// the last owner (capturer or the WinRT delegate) is dropped.
+struct Event(HANDLE);
+unsafe impl Send for Event {}
+unsafe impl Sync for Event {}
+impl Drop for Event {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
 
 pub struct Capturer {
     item: GraphicsCaptureItem,
@@ -78,10 +100,13 @@ pub struct Capturer {
     pool_size: SizeInt32,
     conv: Converter,
     fps: u32,
+    vfr: bool,
+    frame_event: Arc<Event>,
+    arrived_token: Option<i64>,
 }
 
 impl Capturer {
-    pub fn new(gpu: &Gpu, item: GraphicsCaptureItem, cursor: bool, out_w: u32, out_h: u32, fps: u32) -> Res<Capturer> {
+    pub fn new(gpu: &Gpu, item: GraphicsCaptureItem, cursor: bool, out_w: u32, out_h: u32, fps: u32, vfr: bool) -> Res<Capturer> {
         let size = item.Size().ctx("capture item size")?;
         let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&gpu.winrt_device, FMT, POOL_BUFFERS, size)
             .ctx("Could not create the capture frame pool")?;
@@ -104,9 +129,20 @@ impl Capturer {
         }))
         .ctx("capture item Closed handler")?;
 
+        let frame_event = Arc::new(Event(unsafe { CreateEventW(None, false, false, None) }.ctx("capture event")?));
+        let ev = frame_event.clone();
+        let arrived_token = pool
+            .FrameArrived(&TypedEventHandler::<Direct3D11CaptureFramePool, IInspectable>::new(move |_, _| {
+                unsafe {
+                    let _ = SetEvent(ev.0);
+                }
+                Ok(())
+            }))
+            .ok();
+
         let conv = Converter::new(gpu, out_w, out_h, fps)?;
         session.StartCapture().ctx("Could not start capture")?;
-        Ok(Capturer { item, pool, session, closed, pool_size: size, conv, fps })
+        Ok(Capturer { item, pool, session, closed, pool_size: size, conv, fps, vfr, frame_event, arrived_token })
     }
 
     /// Capture loop; returns when `shared.stop` is set or on a fatal error.
@@ -117,41 +153,57 @@ impl Capturer {
         let interval = 10_000_000 / self.fps as i64;
         let mut next_tick = qpc_100ns();
         let mut last: Option<Direct3D11CaptureFrame> = None;
+        let mut last_sent = i64::MIN / 2;
         let mut first_frame_wait = 0u32;
+        crate::info!("capture pacing: {}", if self.vfr { "variable frame rate (skip unchanged frames)" } else { "constant frame rate" });
 
-        while !shared.stop.load(Ordering::SeqCst) {
-            // Sleep until the next tick (std uses a high-resolution waitable timer).
+        'run: while !shared.stop.load(Ordering::SeqCst) {
+            // Rate cap: never faster than the target fps.
             let now = qpc_100ns();
             if next_tick > now {
                 std::thread::sleep(std::time::Duration::from_nanos(((next_tick - now) * 100) as u64));
             }
             if self.closed.load(Ordering::SeqCst) {
-                shared.finish("The captured window was closed; recording stopped.", false);
+                shared.finish("The captured window was closed; capture stopped.", false);
                 break;
             }
 
-            // Drain to the newest frame, releasing older ones back to the pool.
-            let mut newest: Option<Direct3D11CaptureFrame> = None;
-            while let Ok(f) = self.pool.TryGetNextFrame() {
-                if let Some(old) = newest.replace(f) {
-                    let _ = old.Close();
+            let mut fresh = match self.take_newest(&mut last) {
+                Ok(f) => f,
+                Err(e) => {
+                    shared.finish(&e, true);
+                    break;
                 }
-            }
-            if let Some(f) = newest {
-                if let Ok(cs) = f.ContentSize() {
-                    if cs.Width > 0 && cs.Height > 0 && (cs.Width != self.pool_size.Width || cs.Height != self.pool_size.Height) {
-                        crate::info!("source resized to {}x{}", cs.Width, cs.Height);
-                        if let Err(e) = self.pool.Recreate(&self.conv.gpu.winrt_device, FMT, POOL_BUFFERS, cs) {
-                            shared.finish(&crate::util::describe_error("Capture resize failed", &e), true);
+            };
+            if self.vfr && !fresh && last.is_some() {
+                // Nothing changed: sleep until WGC delivers a frame or the heartbeat is due.
+                let deadline = last_sent + HEARTBEAT;
+                loop {
+                    let now = qpc_100ns();
+                    if now >= deadline || shared.stop.load(Ordering::SeqCst) || self.closed.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let ms = ((deadline - now) / 10_000).clamp(1, 100) as u32;
+                    unsafe {
+                        let _ = WaitForSingleObject(self.frame_event.0, ms);
+                    }
+                    match self.take_newest(&mut last) {
+                        Ok(true) => {
+                            fresh = true;
                             break;
                         }
-                        self.pool_size = cs;
+                        Ok(false) => {}
+                        Err(e) => {
+                            shared.finish(&e, true);
+                            break 'run;
+                        }
                     }
                 }
-                if let Some(old) = last.replace(f) {
-                    let _ = old.Close();
+                if shared.stop.load(Ordering::SeqCst) || self.closed.load(Ordering::SeqCst) {
+                    continue;
                 }
             }
+            let _ = fresh;
 
             let Some(frame) = last.as_ref() else {
                 // Nothing captured yet (e.g. minimized window): wait up to ~5 s.
@@ -159,11 +211,12 @@ impl Capturer {
                 if first_frame_wait == (5 * self.fps) {
                     crate::warn!("no frames from the capture source yet");
                 }
-                next_tick += interval;
+                next_tick = qpc_100ns() + interval;
                 continue;
             };
 
-            let pts = (next_tick - t0).max(0);
+            let now = qpc_100ns();
+            let pts = if self.vfr { now - t0 } else { next_tick - t0 }.max(0);
             match self.convert(frame) {
                 Ok(Some(sample)) => unsafe {
                     let _ = sample.SetSampleTime(pts);
@@ -171,6 +224,7 @@ impl Capturer {
                     match tx.try_send(SendBox(sample)) {
                         Ok(()) => {
                             shared.frames.fetch_add(1, Ordering::Relaxed);
+                            last_sent = now;
                         }
                         Err(TrySendError::Full(_)) => {
                             shared.dropped.fetch_add(1, Ordering::Relaxed);
@@ -190,7 +244,11 @@ impl Capturer {
 
             next_tick += interval;
             let now = qpc_100ns();
-            if now - next_tick > interval * 2 {
+            if self.vfr {
+                if next_tick <= now {
+                    next_tick = now + interval / 2; // was idle or late: re-anchor the grid
+                }
+            } else if now - next_tick > interval * 2 {
                 // We fell far behind (system stall): skip ticks, count them as dropped.
                 let behind = (now - next_tick) / interval;
                 shared.dropped.fetch_add(behind as u64, Ordering::Relaxed);
@@ -202,8 +260,36 @@ impl Capturer {
             let _ = f.Close();
         }
         let _ = self.session.Close();
+        if let Some(t) = self.arrived_token.take() {
+            let _ = self.pool.RemoveFrameArrived(t);
+        }
         let _ = self.pool.Close();
         let _ = &self.item;
+    }
+
+    /// Takes the newest queued WGC frame (releasing older ones); handles source
+    /// resizes. Returns whether a new frame arrived.
+    fn take_newest(&mut self, last: &mut Option<Direct3D11CaptureFrame>) -> Res<bool> {
+        let mut newest: Option<Direct3D11CaptureFrame> = None;
+        while let Ok(f) = self.pool.TryGetNextFrame() {
+            if let Some(old) = newest.replace(f) {
+                let _ = old.Close();
+            }
+        }
+        let Some(f) = newest else { return Ok(false) };
+        if let Ok(cs) = f.ContentSize() {
+            if cs.Width > 0 && cs.Height > 0 && (cs.Width != self.pool_size.Width || cs.Height != self.pool_size.Height) {
+                crate::info!("source resized to {}x{}", cs.Width, cs.Height);
+                self.pool
+                    .Recreate(&self.conv.gpu.winrt_device, FMT, POOL_BUFFERS, cs)
+                    .map_err(|e| crate::util::describe_error("Capture resize failed", &e))?;
+                self.pool_size = cs;
+            }
+        }
+        if let Some(old) = last.replace(f) {
+            let _ = old.Close();
+        }
+        Ok(true)
     }
 
     fn convert(&mut self, frame: &Direct3D11CaptureFrame) -> Res<Option<IMFSample>> {

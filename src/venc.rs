@@ -15,9 +15,9 @@ use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Variant::VARIANT;
 use windows::core::Interface;
 
-use crate::config::Preset;
+use crate::config::{Codec, Preset};
 use crate::gpu::Gpu;
-use crate::mfutil::{self, Packet, enum_mfts, get_string, sample_bytes, video_media_type};
+use crate::mfutil::{self, Packet, codec_subtype, enum_mfts, get_string, sample_bytes, video_media_type};
 use crate::recorder::RecShared;
 use crate::replay::HubMsg;
 use crate::util::{Ctx, Res, SendBox, describe_error};
@@ -28,23 +28,37 @@ pub struct VencConfig {
     pub fps: u32,
     pub kbps: u32,
     pub preset: Preset,
+    pub codec: Codec,
 }
+
+/// Force a keyframe if none came out for this long (VFR: the frame-count GOP
+/// would otherwise stretch on a static screen; clips start on keyframes).
+const KEY_EVERY: i64 = 12_000_000;
 
 pub struct VideoEncoder {
     mft: IMFTransform,
     events: Option<IMFMediaEventGenerator>,
-    codec: Option<ICodecAPI>,
+    api: Option<ICodecAPI>,
     provides_samples: bool,
     out_size: u32,
     d3d_aware: bool,
     width: u32,
     height: u32,
     interval: i64,
+    last_key: i64,
+    key_requested: i64,
+    key_warned: bool,
     pub name: String,
     pub hardware: bool,
+    /// Codec actually in use (HEVC falls back to H.264 if unavailable).
+    pub codec: Codec,
 }
 
 fn set_codec(codec: &ICodecAPI, key: &windows::core::GUID, v: u32) -> bool {
+    unsafe { codec.SetValue(key, &VARIANT::from(v)).is_ok() }
+}
+
+fn set_codec_bool(codec: &ICodecAPI, key: &windows::core::GUID, v: bool) -> bool {
     unsafe { codec.SetValue(key, &VARIANT::from(v)).is_ok() }
 }
 
@@ -54,7 +68,9 @@ impl VideoEncoder {
         let flags_hw = MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER;
         let flags_sw = MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER;
         let mut last_err = String::from("No H.264 encoder is installed");
-        for hw in [true, false] {
+        let codecs: &[Codec] = if c.codec == Codec::Hevc { &[Codec::Hevc, Codec::H264] } else { &[Codec::H264] };
+        for &codec in codecs {
+          for hw in [true, false] {
             if hw && force_sw {
                 continue;
             }
@@ -63,10 +79,13 @@ impl VideoEncoder {
                 if hw { flags_hw } else { flags_sw },
                 MFMediaType_Video,
                 MFVideoFormat_NV12,
-                MFVideoFormat_H264,
+                codec_subtype(codec),
             );
+            if codec != c.codec && hw {
+                crate::warn!("no usable {} encoder; falling back to {}", c.codec.short(), codec.short());
+            }
             for act in list {
-                match Self::open(&act, gpu, c, hw) {
+                match Self::open(&act, gpu, c, hw, codec) {
                     Ok(e) => return Ok(e),
                     Err(e) => {
                         crate::warn!("encoder candidate rejected: {e}");
@@ -77,11 +96,12 @@ impl VideoEncoder {
                     }
                 }
             }
+          }
         }
         Err(last_err)
     }
 
-    fn open(act: &IMFActivate, gpu: &Gpu, c: &VencConfig, hardware: bool) -> Res<VideoEncoder> {
+    fn open(act: &IMFActivate, gpu: &Gpu, c: &VencConfig, hardware: bool, codec: Codec) -> Res<VideoEncoder> {
         unsafe {
             let a: IMFAttributes = act.cast().ctx("activate attributes")?;
             let vendor = get_string(&a, &MFT_ENUM_HARDWARE_VENDOR_ID_Attribute).map(|v| match v.to_ascii_uppercase().as_str() {
@@ -94,9 +114,9 @@ impl VideoEncoder {
             let name = match (friendly, vendor) {
                 (Some(n), Some(v)) if !n.to_ascii_uppercase().contains(&v.to_ascii_uppercase()) => format!("{v} {n}"),
                 (Some(n), _) => n,
-                (None, Some(v)) => format!("{v} H.264 hardware encoder"),
-                (None, None) if hardware => "H.264 hardware encoder".into(),
-                (None, None) => "Microsoft H.264 software encoder".into(),
+                (None, Some(v)) => format!("{v} {} hardware encoder", codec.short()),
+                (None, None) if hardware => format!("{} hardware encoder", codec.short()),
+                (None, None) => format!("Microsoft {} software encoder", codec.short()),
             };
 
             let mft: IMFTransform = act.ActivateObject().ctx("Could not load the H.264 encoder")?;
@@ -115,8 +135,8 @@ impl VideoEncoder {
             }
 
             // Tuning (must precede SetOutputType for some encoders). Each is optional.
-            let codec: Option<ICodecAPI> = mft.cast().ok();
-            if let Some(cd) = &codec {
+            let api: Option<ICodecAPI> = mft.cast().ok();
+            if let Some(cd) = &api {
                 set_codec(cd, &CODECAPI_AVEncCommonRateControlMode, eAVEncCommonRateControlMode_UnconstrainedVBR.0 as u32);
                 set_codec(cd, &CODECAPI_AVEncCommonMeanBitRate, c.kbps * 1000);
                 set_codec(cd, &CODECAPI_AVEncCommonQualityVsSpeed, c.preset.quality_vs_speed());
@@ -124,6 +144,11 @@ impl VideoEncoder {
                 set_codec(cd, &CODECAPI_AVEncMPVGOPSize, c.fps);
                 // No B-frames: decode order == display order (simple, low latency).
                 set_codec(cd, &CODECAPI_AVEncMPVDefaultBPictureCount, 0);
+                // Low-latency mode: no lookahead/reordering, fewer frames held in
+                // the encoder (less VRAM, less work per frame).
+                if std::env::var_os("SWIFT_NO_LOWLATENCY").is_none() {
+                    set_codec_bool(cd, &CODECAPI_AVLowLatencyMode, true);
+                }
             }
 
             let f = mfutil::Formats {
@@ -131,10 +156,11 @@ impl VideoEncoder {
                 height: c.height,
                 fps: c.fps,
                 kbps: c.kbps,
+                codec,
                 video_header: Vec::new(),
                 audio: None,
             };
-            let out = mfutil::h264_type(&f)?;
+            let out = mfutil::video_out_type(&f)?;
             mft.SetOutputType(0, &out, 0).ctx(&format!("{name}: output type rejected"))?;
             let input = video_media_type(&MFVideoFormat_NV12, c.width, c.height, c.fps)?;
             if mft.SetInputType(0, &input, 0).is_err() {
@@ -164,15 +190,19 @@ impl VideoEncoder {
             Ok(VideoEncoder {
                 mft,
                 events,
-                codec,
+                api,
                 provides_samples,
                 out_size: info.cbSize.max(1 << 20),
                 d3d_aware,
                 width: c.width,
                 height: c.height,
                 interval: 10_000_000 / c.fps as i64,
+                last_key: i64::MIN / 2,
+                key_requested: i64::MIN / 2,
+                key_warned: false,
                 name,
                 hardware,
+                codec,
             })
         }
     }
@@ -240,10 +270,14 @@ impl VideoEncoder {
     }
 
     fn feed(&mut self, sample: IMFSample, shared: &RecShared) -> Res<()> {
-        if shared.force_key.swap(false, Ordering::SeqCst) {
-            if let Some(c) = &self.codec {
-                if !set_codec(c, &CODECAPI_AVEncVideoForceKeyFrame, 1) {
-                    crate::info!("encoder ignores forced keyframes; recording starts at the next regular one");
+        let t = unsafe { sample.GetSampleTime() }.unwrap_or(0);
+        let overdue = t - self.last_key >= KEY_EVERY && t - self.key_requested >= KEY_EVERY / 2;
+        if shared.force_key.swap(false, Ordering::SeqCst) || overdue {
+            self.key_requested = t;
+            if let Some(c) = &self.api {
+                if !set_codec(c, &CODECAPI_AVEncVideoForceKeyFrame, 1) && !self.key_warned {
+                    self.key_warned = true;
+                    crate::info!("encoder ignores forced keyframes; relying on its regular GOP");
                 }
             }
         }
@@ -303,8 +337,11 @@ impl VideoEncoder {
                 key: s.GetUINT32(&MFSampleExtension_CleanPoint).unwrap_or(0) != 0,
                 time: s.GetSampleTime().unwrap_or(0),
                 duration: s.GetSampleDuration().unwrap_or(self.interval),
-                data: data.into(),
+                data,
             };
+            if p.key {
+                self.last_key = p.time;
+            }
             let _ = hub.send(HubMsg::Packet(p));
             Ok(true)
         }

@@ -1,5 +1,6 @@
 //! Notification-area icon with a small menu: Start/Stop, Save clip, Show, Quit.
 
+use std::sync::Arc;
 use std::sync::mpsc::Sender;
 
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
@@ -26,7 +27,8 @@ fn icon(recording: bool) -> Option<Icon> {
 }
 
 impl Tray {
-    pub fn create(ctl: Sender<Command>, ui: Sender<UiCmd>, ctx: eframe::egui::Context) -> Option<Tray> {
+    /// Must be called on a thread that runs a Win32 message loop.
+    pub fn create(ctl: Sender<Command>, on_ui: Arc<dyn Fn(UiCmd) + Send + Sync>) -> Option<Tray> {
         let toggle = MenuItem::with_id("toggle", "Start recording", true, None);
         let clip = MenuItem::with_id("clip", "Save replay clip", false, None);
         let show = MenuItem::with_id("show", "Show Swift", true, None);
@@ -34,7 +36,7 @@ impl Tray {
         let menu = Menu::new();
         menu.append_items(&[&toggle, &clip, &show, &PredefinedMenuItem::separator(), &quit]).ok()?;
 
-        let (ctl2, ui2, ctx2) = (ctl.clone(), ui.clone(), ctx.clone());
+        let (ctl2, ui2) = (ctl.clone(), on_ui.clone());
         MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |e: MenuEvent| {
             match e.id.0.as_str() {
                 "toggle" => {
@@ -43,15 +45,10 @@ impl Tray {
                 "clip" => {
                     let _ = ctl2.send(Command::SaveClip);
                 }
-                "show" => {
-                    let _ = ui2.send(UiCmd::Show);
-                }
-                "quit" => {
-                    let _ = ui2.send(UiCmd::Quit);
-                }
+                "show" => ui2(UiCmd::Show),
+                "quit" => ui2(UiCmd::Quit),
                 _ => {}
             }
-            ctx2.request_repaint();
         })));
         TrayIconEvent::set_event_handler(Some(move |e: TrayIconEvent| {
             let show = matches!(
@@ -60,8 +57,7 @@ impl Tray {
                     | TrayIconEvent::DoubleClick { button: MouseButton::Left, .. }
             );
             if show {
-                let _ = ui.send(UiCmd::Show);
-                ctx.request_repaint();
+                on_ui(UiCmd::Show);
             }
         }));
 

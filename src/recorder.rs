@@ -10,7 +10,7 @@
 //! the window is minimized or hidden in the tray.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicIsize, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicIsize, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -24,7 +24,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::aenc::AacEncoder;
 use crate::capture::{self, Capturer, Target};
-use crate::config::{Preset, Settings, SourceSel};
+use crate::config::{Codec, Preset, Settings, SourceSel};
 use crate::gpu::Gpu;
 use crate::mfutil::Formats;
 use crate::mux::unique_path;
@@ -34,6 +34,12 @@ use crate::venc::{VencConfig, VideoEncoder};
 
 /// Our own top-level window (set by the UI), excluded from display capture.
 pub static OWN_HWND: AtomicIsize = AtomicIsize::new(0);
+/// Process id of the separate UI process (ignored by game detection).
+pub static UI_PID: AtomicU32 = AtomicU32::new(0);
+
+/// With "only while a game runs": keep the buffer this long after the game
+/// leaves the foreground, so alt-tabbing never throws away the replay.
+const GAME_GRACE: Duration = Duration::from_secs(120);
 
 /// State shared by the threads of one pipeline.
 #[derive(Default)]
@@ -95,7 +101,11 @@ pub struct Status {
     /// Instant replay buffer is running.
     pub replay_active: bool,
     pub replay_buffered: f32,
+    /// Why instant replay is paused (screen locked, on battery, ...).
+    pub replay_paused: Option<String>,
     pub saving_clip: bool,
+    /// The pipeline is capturing a display (the UI hides itself from capture).
+    pub capturing_display: bool,
 }
 
 impl Default for Status {
@@ -112,7 +122,9 @@ impl Default for Status {
             out_size: (0, 0),
             replay_active: false,
             replay_buffered: 0.0,
+            replay_paused: None,
             saving_clip: false,
+            capturing_display: false,
         }
     }
 }
@@ -180,6 +192,8 @@ struct PipeCfg {
     fps: u32,
     kbps: u32,
     preset: Preset,
+    codec: Codec,
+    vfr: bool,
     system_audio: bool,
     microphone: bool,
     show_cursor: bool,
@@ -193,6 +207,8 @@ impl PipeCfg {
             fps: s.fps,
             kbps: s.effective_kbps(),
             preset: s.preset,
+            codec: s.codec,
+            vfr: s.vfr,
             system_audio: s.system_audio,
             microphone: s.microphone,
             show_cursor: s.show_cursor,
@@ -210,11 +226,31 @@ struct Ctl {
     settings_dirty: Option<Instant>,
     retry_at: Option<Instant>,
     retries: u32,
+    /// Why replay is paused right now (None = it may run).
+    paused: Option<String>,
+    last_game: Option<Instant>,
+    last_pause_check: Instant,
+    /// Replay failed to start with the current settings; wait for a change.
+    replay_failed: bool,
 }
 
 impl Ctl {
     fn new(status: Arc<Mutex<Status>>, settings: Arc<Mutex<Settings>>, notify: Notify, events: Sender<Command>) -> Ctl {
-        Ctl { status, settings, notify, events, pipe: None, recording: false, settings_dirty: None, retry_at: None, retries: 0 }
+        Ctl {
+            status,
+            settings,
+            notify,
+            events,
+            pipe: None,
+            recording: false,
+            settings_dirty: None,
+            retry_at: None,
+            retries: 0,
+            paused: None,
+            last_game: None,
+            last_pause_check: Instant::now() - Duration::from_secs(10),
+            replay_failed: false,
+        }
     }
 
     fn settings(&self) -> Settings {
@@ -236,6 +272,8 @@ impl Ctl {
                 s.is_error = true;
             });
         }
+        crate::power::init();
+        self.check_pause(true);
         if self.settings().replay_enabled {
             self.apply_settings();
         }
@@ -261,6 +299,8 @@ impl Ctl {
                 if !self.recording && t.elapsed() > Duration::from_millis(700) {
                     self.settings_dirty = None;
                     self.retries = 0;
+                    self.replay_failed = false;
+                    self.check_pause(true);
                     self.apply_settings();
                 }
             }
@@ -271,6 +311,7 @@ impl Ctl {
                     self.apply_settings();
                 }
             }
+            self.check_pause(false);
             self.poll_pipeline();
         }
         if self.recording {
@@ -284,13 +325,65 @@ impl Ctl {
         }
     }
 
-    /// Makes the running pipeline match the settings.
+    fn want_replay(&self, s: &Settings) -> bool {
+        s.replay_enabled && self.paused.is_none() && !self.replay_failed
+    }
+
+    /// Why replay should not run right now. Lock / display-off / battery
+    /// apply at once; "games only" keeps running for GAME_GRACE after the
+    /// game leaves the foreground (restarting capture mid-match would stutter).
+    fn pause_reason(&mut self, s: &Settings) -> Option<String> {
+        if crate::power::session_locked() {
+            return Some("screen locked".into());
+        }
+        if crate::power::display_off() {
+            return Some("display off".into());
+        }
+        if s.pause_on_battery && crate::power::on_battery() {
+            return Some("on battery".into());
+        }
+        if s.replay_games_only {
+            if crate::power::fullscreen_app() {
+                self.last_game = Some(Instant::now());
+            }
+            if !self.last_game.map(|t| t.elapsed() < GAME_GRACE).unwrap_or(false) {
+                return Some("waiting for a fullscreen game".into());
+            }
+        }
+        None
+    }
+
+    /// Re-evaluates the pause conditions (about once a second).
+    fn check_pause(&mut self, force: bool) {
+        if !force && self.last_pause_check.elapsed() < Duration::from_secs(1) {
+            return;
+        }
+        self.last_pause_check = Instant::now();
+        let s = self.settings();
+        let reason = self.pause_reason(&s);
+        if reason != self.paused {
+            match &reason {
+                Some(r) => crate::info!("instant replay paused: {r}"),
+                None => crate::info!("instant replay resumed"),
+            }
+            self.paused = reason;
+            if !force && !self.recording && self.settings_dirty.is_none() {
+                self.apply_settings();
+            } else {
+                self.update_replay_status(&s);
+            }
+        }
+    }
+
+    /// Makes the running pipeline match the settings and pause state.
     fn apply_settings(&mut self) {
         let s = self.settings();
         let want = PipeCfg::from(&s);
+        let replay = self.want_replay(&s);
         if let Some(p) = &self.pipe {
             let _ = p.hub.send(HubMsg::SetKeep(if s.replay_enabled { s.replay_secs } else { 0 }));
-            if p.cfg == want && (s.replay_enabled || self.recording) {
+            if self.recording || (p.cfg == want && replay) {
+                // Keep it (a recording finishes with the settings it started with).
                 self.update_replay_status(&s);
                 return;
             }
@@ -298,15 +391,15 @@ impl Ctl {
                 p.stop();
             }
         }
-        if s.replay_enabled {
+        if replay {
             match Pipeline::start(&s, self.events.clone()) {
                 Ok(p) => {
-                    let enc = p.encoder.clone();
-                    let size = p.size;
+                    let (enc, size, disp) = (p.encoder.clone(), p.size, p.excluded_display);
                     self.pipe = Some(p);
                     self.set(|st| {
                         st.encoder = enc;
                         st.out_size = size;
+                        st.capturing_display = disp;
                         if !st.is_error || st.message.contains("replay") {
                             st.message = format!("Instant replay on — press {} to save the last {} s.", label(&s.clip_hotkey), s.replay_secs);
                             st.is_error = false;
@@ -314,6 +407,7 @@ impl Ctl {
                     });
                 }
                 Err(e) => {
+                    self.replay_failed = true;
                     self.set(|st| {
                         st.message = format!("Instant replay could not start: {e}");
                         st.is_error = true;
@@ -326,7 +420,13 @@ impl Ctl {
 
     fn update_replay_status(&self, s: &Settings) {
         let active = s.replay_enabled && self.pipe.is_some();
-        self.set(|st| st.replay_active = active);
+        let paused = if s.replay_enabled && !active { self.paused.clone() } else { None };
+        let disp = self.pipe.as_ref().map(|p| p.excluded_display).unwrap_or(false);
+        self.set(|st| {
+            st.replay_active = active;
+            st.replay_paused = paused;
+            st.capturing_display = disp;
+        });
     }
 
     fn ensure_pipeline(&mut self, s: &Settings) -> Res<()> {
@@ -339,11 +439,12 @@ impl Ctl {
         if self.pipe.is_none() {
             let p = Pipeline::start(s, self.events.clone())?;
             let _ = p.hub.send(HubMsg::SetKeep(if s.replay_enabled { s.replay_secs } else { 0 }));
-            let (enc, size) = (p.encoder.clone(), p.size);
+            let (enc, size, disp) = (p.encoder.clone(), p.size, p.excluded_display);
             self.pipe = Some(p);
             self.set(|st| {
                 st.encoder = enc;
                 st.out_size = size;
+                st.capturing_display = disp;
             });
         }
         Ok(())
@@ -413,16 +514,12 @@ impl Ctl {
             }
             None => None,
         };
-        // Without instant replay the pipeline only existed for this recording.
-        if !s.replay_enabled || self.settings_dirty.is_some() {
-            if let Some(p) = self.pipe.take() {
-                p.stop();
-            }
-        }
         self.report_recording(result, None);
-        if s.replay_enabled && self.pipe.is_none() {
-            self.apply_settings();
-        }
+        // Stops the pipeline if replay is off/paused, or applies settings
+        // edited during the recording.
+        self.settings_dirty = None;
+        self.replay_failed = false;
+        self.apply_settings();
         self.update_replay_status(&s);
     }
 
@@ -457,8 +554,15 @@ impl Ctl {
     fn save_clip(&mut self) {
         let s = self.settings();
         let Some(p) = self.pipe.as_ref().filter(|_| s.replay_enabled) else {
+            let msg = match &self.paused {
+                Some(r) if s.replay_enabled => format!("Instant replay is paused ({r}) — nothing to save."),
+                _ => "Instant replay is off — turn it on to save clips.".into(),
+            };
+            if s.clip_sound {
+                beep(false);
+            }
             self.set(|st| {
-                st.message = "Instant replay is off — turn it on to save clips.".into();
+                st.message = msg;
                 st.is_error = true;
             });
             return;
@@ -601,6 +705,8 @@ pub struct Pipeline {
     cfg: PipeCfg,
     t0: i64,
     excluded_self: bool,
+    /// Capturing a display (our window should be hidden from capture).
+    pub excluded_display: bool,
     pub encoder: String,
     pub size: (u32, u32),
 }
@@ -621,8 +727,11 @@ impl Pipeline {
             target, src.Width, src.Height, w, h, s.fps, s.effective_kbps(), s.preset, s.system_audio, s.microphone, s.show_cursor, gpu.adapter
         );
 
-        let venc = VideoEncoder::new(&gpu, &VencConfig { width: w, height: h, fps: s.fps, kbps: s.effective_kbps(), preset: s.preset })?;
-        let encoder = format!("{} ({})", venc.name, if venc.hardware { "hardware" } else { "software" });
+        let venc = VideoEncoder::new(
+            &gpu,
+            &VencConfig { width: w, height: h, fps: s.fps, kbps: s.effective_kbps(), preset: s.preset, codec: s.codec },
+        )?;
+        let encoder = format!("{} ({}, {})", venc.name, venc.codec.short(), if venc.hardware { "hardware" } else { "software" });
         crate::info!("encoder selected: {encoder}");
         let aenc = if audio { Some(AacEncoder::new()?) } else { None };
         let formats = Formats {
@@ -630,10 +739,11 @@ impl Pipeline {
             height: h,
             fps: s.fps,
             kbps: s.effective_kbps(),
+            codec: venc.codec,
             video_header: Vec::new(),
             audio: aenc.as_ref().map(|a| a.user_data.clone()),
         };
-        let capturer = Capturer::new(&gpu, item, s.show_cursor, w, h, s.fps)?;
+        let capturer = Capturer::new(&gpu, item, s.show_cursor, w, h, s.fps, s.vfr)?;
 
         // Keep our own window out of display captures.
         let mut excluded_self = false;
@@ -703,6 +813,7 @@ impl Pipeline {
             cfg: PipeCfg::from(s),
             t0,
             excluded_self,
+            excluded_display: matches!(target, Target::Monitor(_)),
             encoder,
             size: (w, h),
         })
@@ -764,6 +875,10 @@ pub fn selftest(args: &[String]) -> i32 {
                 }
             }
             "--mic" => s.microphone = true,
+            "--hevc" => s.codec = Codec::Hevc,
+            "--h264" => s.codec = Codec::H264,
+            "--cfr" => s.vfr = false,
+            "--vfr" => s.vfr = true,
             "--no-audio" => {
                 s.system_audio = false;
                 s.microphone = false

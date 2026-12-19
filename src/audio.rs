@@ -247,7 +247,9 @@ pub fn run(system: bool, mic: bool, t0: i64, shared: Arc<RecShared>, mut aac: Aa
     loop {
         let stopping = shared.stop.load(Ordering::SeqCst);
         if !stopping {
-            std::thread::sleep(std::time::Duration::from_millis(10));
+            // 25 ms polling (40 wakeups/s) is plenty with a 200 ms device buffer
+            // and a 100 ms mixing delay.
+            std::thread::sleep(std::time::Duration::from_millis(25));
         }
         for s in sources.iter_mut().filter(|s| !s.failed) {
             if let Err(e) = s.drain(t0, out_pos) {

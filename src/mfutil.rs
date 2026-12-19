@@ -1,11 +1,10 @@
 //! Media Foundation helpers shared by the encoders and the MP4 muxer.
 
-use std::sync::Arc;
-
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::core::{GUID, PWSTR};
 
+use crate::config::Codec;
 use crate::util::{Ctx, Res};
 
 pub const AUDIO_RATE: u32 = 48_000;
@@ -13,7 +12,7 @@ pub const AUDIO_CHANNELS: u32 = 2;
 /// AAC bitrate in bytes/s (24000 = 192 kbps).
 pub const AAC_BYTES_PER_SEC: u32 = 24_000;
 
-/// One encoded access unit (H.264 frame or AAC frame). Times are in 100 ns
+/// One encoded access unit (H.264/HEVC frame or AAC frame). Times are in 100 ns
 /// units relative to the pipeline start.
 #[derive(Clone)]
 pub struct Packet {
@@ -21,7 +20,7 @@ pub struct Packet {
     pub key: bool,
     pub time: i64,
     pub duration: i64,
-    pub data: Arc<[u8]>,
+    pub data: Vec<u8>,
 }
 
 /// What a muxer needs to know to write the streams (passthrough, no re-encode).
@@ -31,7 +30,9 @@ pub struct Formats {
     pub height: u32,
     pub fps: u32,
     pub kbps: u32,
-    /// H.264 SPS + PPS in Annex-B form (learned from the first keyframe).
+    pub codec: Codec,
+    /// Parameter sets in Annex-B form (H.264 SPS+PPS, HEVC VPS+SPS+PPS),
+    /// learned from the first keyframe.
     pub video_header: Vec<u8>,
     /// AAC `MF_MT_USER_DATA` (HEAACWAVEINFO tail + AudioSpecificConfig), None = no audio.
     pub audio: Option<Vec<u8>>,
@@ -65,11 +66,23 @@ pub fn video_media_type(subtype: &GUID, w: u32, h: u32, fps: u32) -> Res<IMFMedi
     }
 }
 
-pub fn h264_type(f: &Formats) -> Res<IMFMediaType> {
-    let t = video_media_type(&MFVideoFormat_H264, f.width, f.height, f.fps)?;
+pub fn codec_subtype(c: Codec) -> GUID {
+    match c {
+        Codec::H264 => MFVideoFormat_H264,
+        Codec::Hevc => MFVideoFormat_HEVC,
+    }
+}
+
+/// Encoded video media type (encoder output, and MP4 passthrough input).
+pub fn video_out_type(f: &Formats) -> Res<IMFMediaType> {
+    let t = video_media_type(&codec_subtype(f.codec), f.width, f.height, f.fps)?;
+    let profile = match f.codec {
+        Codec::H264 => eAVEncH264VProfile_High.0 as u32,
+        Codec::Hevc => eAVEncH265VProfile_Main_420_8.0 as u32,
+    };
     unsafe {
         t.SetUINT32(&MF_MT_AVG_BITRATE, f.kbps * 1000).ctx("bitrate")?;
-        t.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32).ctx("profile")?;
+        t.SetUINT32(&MF_MT_MPEG2_PROFILE, profile).ctx("profile")?;
         if !f.video_header.is_empty() {
             t.SetBlob(&MF_MT_MPEG_SEQUENCE_HEADER, &f.video_header).ctx("sequence header")?;
         }
@@ -168,8 +181,9 @@ pub fn sample_bytes(s: &IMFSample) -> Res<Vec<u8>> {
     }
 }
 
-/// Extracts SPS (7) and PPS (8) NAL units from an Annex-B H.264 access unit.
-pub fn h264_param_sets(data: &[u8]) -> Option<Vec<u8>> {
+/// Extracts the parameter-set NAL units from an Annex-B keyframe:
+/// H.264 SPS (7) + PPS (8); HEVC VPS (32) + SPS (33) + PPS (34).
+pub fn param_sets(codec: Codec, data: &[u8]) -> Option<Vec<u8>> {
     let mut starts = Vec::new(); // (start code pos, payload pos)
     let mut i = 0;
     while i + 3 <= data.len() {
@@ -181,20 +195,26 @@ pub fn h264_param_sets(data: &[u8]) -> Option<Vec<u8>> {
             i += 1;
         }
     }
+    let wanted: &[u8] = match codec {
+        Codec::H264 => &[7, 8],
+        Codec::Hevc => &[32, 33, 34],
+    };
     let mut out = Vec::new();
-    let (mut sps, mut pps) = (false, false);
+    let mut found = 0u32;
     for (k, &(_, payload)) in starts.iter().enumerate() {
         let end = starts.get(k + 1).map(|s| s.0).unwrap_or(data.len());
         if payload >= end {
             continue;
         }
-        let t = data[payload] & 0x1f;
-        if t == 7 || t == 8 {
+        let t = match codec {
+            Codec::H264 => data[payload] & 0x1f,
+            Codec::Hevc => (data[payload] >> 1) & 0x3f,
+        };
+        if let Some(i) = wanted.iter().position(|&w| w == t) {
             out.extend_from_slice(&[0, 0, 0, 1]);
             out.extend_from_slice(&data[payload..end]);
-            sps |= t == 7;
-            pps |= t == 8;
+            found |= 1 << i;
         }
     }
-    (sps && pps).then_some(out)
+    (found == (1 << wanted.len()) - 1).then_some(out)
 }

@@ -1,23 +1,25 @@
-//! egui front-end. Repaints only on input or, while recording / buffering,
-//! a few times per second for the timers, so the UI costs ~nothing when idle.
+//! The window (`swift.exe --ui`): a separate process that talks to the agent
+//! over a pipe and only exists while it is open. Repaints only on input or
+//! when the agent's status changes (checked 4×/s by a background thread).
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use eframe::egui::{self, Color32, RichText, Vec2};
 use global_hotkey::hotkey::HotKey;
-use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use windows::Win32::Foundation::HWND;
+use windows::Win32::UI::WindowsAndMessaging::{SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE};
 
-use crate::config::{self, Preset, REPLAY_CHOICES, Settings, SourceSel};
-use crate::recorder::{Command, Controller, OWN_HWND, RecState};
+use crate::config::{self, Codec, Preset, REPLAY_CHOICES, Settings, SourceSel};
+use crate::ipc::{self, AgentInfo, Client};
+use crate::recorder::{OWN_HWND, RecState, Status};
 use crate::sources::{self, MonitorInfo, WindowInfo};
-use crate::tray::{Tray, UiCmd};
 
 const RED: Color32 = Color32::from_rgb(229, 72, 77);
 const GREEN: Color32 = Color32::from_rgb(64, 190, 110);
+const AMBER: Color32 = Color32::from_rgb(220, 160, 60);
 const BLUE: Color32 = Color32::from_rgb(52, 120, 220);
 
 /// Display form of a stored hotkey ("Ctrl+Shift+KeyR" -> "Ctrl+Shift+R").
@@ -65,25 +67,28 @@ fn key_token(k: egui::Key) -> Option<(String, bool)> {
     None
 }
 
+struct Shared {
+    status: Status,
+    info: AgentInfo,
+}
+
 pub struct SwiftApp {
     settings: Settings,
     saved: Settings,
-    ctl: Controller,
+    client: Arc<Mutex<Client>>,
+    shared: Arc<Mutex<Shared>>,
+    agent_gone: Arc<AtomicBool>,
     monitors: Vec<MonitorInfo>,
     windows: Vec<WindowInfo>,
-    hk_manager: Option<GlobalHotKeyManager>,
-    hk_registered: Vec<HotKey>,
-    hk_record_id: Arc<AtomicU32>,
-    hk_clip_id: Arc<AtomicU32>,
-    hk_error: Option<String>,
     capturing: Option<Which>,
-    tray: Option<Tray>,
-    ui_rx: Receiver<UiCmd>,
-    hidden: bool,
+    local_error: Option<String>,
+    excluded: bool,
+    /// Closing hands control back to the tray (agent keeps running).
+    to_tray: bool,
 }
 
 impl SwiftApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, settings: Settings) -> SwiftApp {
+    pub fn new(cc: &eframe::CreationContext<'_>, client: Client) -> SwiftApp {
         if let Ok(h) = cc.window_handle() {
             if let RawWindowHandle::Win32(w) = h.as_raw() {
                 OWN_HWND.store(w.hwnd.get(), Ordering::SeqCst);
@@ -92,88 +97,63 @@ impl SwiftApp {
         let ctx = cc.egui_ctx.clone();
         style(&ctx);
 
-        let repaint_ctx = ctx.clone();
-        let ctl = Controller::spawn(settings.clone(), Arc::new(move || repaint_ctx.request_repaint()));
+        let mut client = client;
+        let _ = client.request(&format!("hello {}", std::process::id()));
+        let settings = client
+            .request("settings")
+            .map(|t| config::from_text(&ipc::decode(&t)))
+            .unwrap_or_else(|_| config::load());
+        let (status, info) = client.request("status").map(|l| ipc::parse_status(&l)).unwrap_or_default();
+        let client = Arc::new(Mutex::new(client));
+        let shared = Arc::new(Mutex::new(Shared { status, info }));
+        let agent_gone = Arc::new(AtomicBool::new(false));
 
-        // Global hotkeys -> controller directly (works while minimized, hidden or in a game).
-        let hk_record_id = Arc::new(AtomicU32::new(0));
-        let hk_clip_id = Arc::new(AtomicU32::new(0));
-        let hk_manager = match GlobalHotKeyManager::new() {
-            Ok(m) => Some(m),
-            Err(e) => {
-                crate::warn!("global hotkeys unavailable: {e}");
-                None
-            }
-        };
+        // Status poller: wakes the UI only when something visible changed.
         {
-            let (tx, rec, clip, ctx) = (ctl.sender(), hk_record_id.clone(), hk_clip_id.clone(), ctx.clone());
-            GlobalHotKeyEvent::set_event_handler(Some(move |e: GlobalHotKeyEvent| {
-                if e.state != HotKeyState::Pressed {
-                    return;
+            let (client, shared, gone, ctx) = (client.clone(), shared.clone(), agent_gone.clone(), ctx.clone());
+            let _ = std::thread::Builder::new().name("swift-ui-poll".into()).spawn(move || {
+                let mut last = String::new();
+                loop {
+                    std::thread::sleep(Duration::from_millis(250));
+                    let r = client.lock().map_err(|_| String::new()).and_then(|mut c| c.request("status"));
+                    match r {
+                        Ok(line) if line != last => {
+                            let (st, info) = ipc::parse_status(&line);
+                            if let Ok(mut g) = shared.lock() {
+                                g.status = st;
+                                g.info = info;
+                            }
+                            last = line;
+                            ctx.request_repaint();
+                        }
+                        Ok(_) => {}
+                        Err(_) => {
+                            gone.store(true, Ordering::SeqCst);
+                            ctx.request_repaint();
+                            break;
+                        }
+                    }
                 }
-                if e.id == rec.load(Ordering::SeqCst) {
-                    let _ = tx.send(Command::Toggle);
-                } else if e.id == clip.load(Ordering::SeqCst) {
-                    let _ = tx.send(Command::SaveClip);
-                }
-                ctx.request_repaint();
-            }));
+            });
         }
 
-        let (ui_tx, ui_rx) = mpsc::channel();
-        let tray = Tray::create(ctl.sender(), ui_tx, ctx.clone());
-
-        let mut app = SwiftApp {
+        SwiftApp {
             saved: settings.clone(),
             settings,
-            ctl,
+            client,
+            shared,
+            agent_gone,
             monitors: sources::monitors(),
             windows: Vec::new(),
-            hk_manager,
-            hk_registered: Vec::new(),
-            hk_record_id,
-            hk_clip_id,
-            hk_error: None,
             capturing: None,
-            tray,
-            ui_rx,
-            hidden: false,
-        };
-        app.register_hotkeys();
-        app
+            local_error: None,
+            excluded: false,
+            to_tray: false,
+        }
     }
 
-    fn unregister_hotkeys(&mut self) {
-        if let Some(m) = &self.hk_manager {
-            for hk in self.hk_registered.drain(..) {
-                let _ = m.unregister(hk);
-            }
-        }
-        self.hk_record_id.store(0, Ordering::SeqCst);
-        self.hk_clip_id.store(0, Ordering::SeqCst);
-    }
-
-    fn register_hotkeys(&mut self) {
-        self.unregister_hotkeys();
-        let Some(m) = &self.hk_manager else { return };
-        let mut errors = Vec::new();
-        for (which, text) in [(Which::Record, self.settings.hotkey.clone()), (Which::Clip, self.settings.clip_hotkey.clone())] {
-            if text.trim().is_empty() {
-                continue;
-            }
-            match text.parse::<HotKey>() {
-                Ok(hk) => match m.register(hk) {
-                    Ok(()) => {
-                        let slot = if which == Which::Record { &self.hk_record_id } else { &self.hk_clip_id };
-                        slot.store(hk.id(), Ordering::SeqCst);
-                        self.hk_registered.push(hk);
-                    }
-                    Err(_) => errors.push(format!("{} is already used by another app", hotkey_label(&text))),
-                },
-                Err(e) => errors.push(format!("Invalid hotkey {text}: {e}")),
-            }
-        }
-        self.hk_error = (!errors.is_empty()).then(|| errors.join(" · "));
+    fn request(&self, req: &str) -> Option<String> {
+        self.client.lock().ok()?.request(req).ok()
     }
 
     fn refresh_sources(&mut self) {
@@ -192,40 +172,36 @@ impl SwiftApp {
         }
     }
 
-    fn show_window(&mut self, ctx: &egui::Context) {
-        self.hidden = false;
-        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-        native_show();
-    }
-
-    fn hide_to_tray(&mut self, ctx: &egui::Context) {
-        if self.tray.is_none() {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
-            return;
-        }
-        self.hidden = true;
-        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+    /// Close the window but keep Swift running in the tray (frees the UI's memory).
+    fn close_to_tray(&mut self, ctx: &egui::Context) {
+        self.to_tray = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
 
     fn persist(&mut self) {
-        if self.settings == self.saved {
+        if self.settings == self.saved || self.capturing.is_some() {
             return;
         }
-        if let Ok(mut s) = self.ctl.settings.lock() {
-            *s = self.settings.clone();
-        }
-        if self.capturing.is_none()
-            && (self.settings.hotkey != self.saved.hotkey || self.settings.clip_hotkey != self.saved.clip_hotkey)
-        {
-            self.register_hotkeys();
-        }
-        if let Err(e) = config::save(&self.settings) {
-            crate::warn!("could not save settings: {e}");
+        let text = ipc::encode(&config::to_text(&self.settings, true));
+        if self.request(&format!("set {text}")).is_none() {
+            self.local_error = Some("Lost connection to the Swift agent.".into());
         }
         self.saved = self.settings.clone();
-        self.ctl.send(Command::SettingsChanged);
+    }
+
+    /// Hide our own window from capture while the agent captures a display.
+    fn update_exclusion(&mut self, capturing_display: bool) {
+        if capturing_display == self.excluded {
+            return;
+        }
+        let h = OWN_HWND.load(Ordering::SeqCst);
+        if h == 0 {
+            return;
+        }
+        let aff = if capturing_display { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE };
+        if unsafe { SetWindowDisplayAffinity(HWND(h as _), aff) }.is_ok() {
+            self.excluded = capturing_display;
+        }
     }
 
     /// While capturing a hotkey: the next key press (with modifiers) becomes it.
@@ -235,17 +211,16 @@ impl SwiftApp {
         for ev in events {
             let egui::Event::Key { key, pressed: true, modifiers, .. } = ev else { continue };
             if key == egui::Key::Escape {
-                self.capturing = None;
-                self.register_hotkeys();
+                self.end_capture();
                 return;
             }
             let Some((token, needs_mod)) = key_token(key) else {
-                self.hk_error = Some(format!("{} can't be used as a hotkey.", key.name()));
+                self.local_error = Some(format!("{} can't be used as a hotkey.", key.name()));
                 continue;
             };
             let has_mod = modifiers.ctrl || modifiers.alt || modifiers.shift;
             if needs_mod && !has_mod {
-                self.hk_error = Some(format!("Use Ctrl, Alt or Shift with {} (or pick an F-key).", key.name()));
+                self.local_error = Some(format!("Use Ctrl, Alt or Shift with {} (or pick an F-key).", key.name()));
                 continue;
             }
             let mut parts = Vec::new();
@@ -262,21 +237,26 @@ impl SwiftApp {
             let combo = parts.join("+");
             let other = if which == Which::Record { &self.settings.clip_hotkey } else { &self.settings.hotkey };
             if combo.eq_ignore_ascii_case(other) {
-                self.hk_error = Some(format!("{} is already used for the other action.", hotkey_label(&combo)));
+                self.local_error = Some(format!("{} is already used for the other action.", hotkey_label(&combo)));
                 continue;
             }
             if combo.parse::<HotKey>().is_err() {
-                self.hk_error = Some(format!("{} isn't supported as a global hotkey.", hotkey_label(&combo)));
+                self.local_error = Some(format!("{} isn't supported as a global hotkey.", hotkey_label(&combo)));
                 continue;
             }
             match which {
                 Which::Record => self.settings.hotkey = combo,
                 Which::Clip => self.settings.clip_hotkey = combo,
             }
-            self.capturing = None;
-            self.register_hotkeys();
+            self.end_capture();
             return;
         }
+    }
+
+    fn end_capture(&mut self) {
+        self.capturing = None;
+        self.persist();
+        let _ = self.request("hotkeys on");
     }
 
     fn hotkey_row(&mut self, ui: &mut egui::Ui, which: Which) {
@@ -290,10 +270,10 @@ impl SwiftApp {
                 ui.ctx().request_repaint_after(Duration::from_millis(100));
             } else {
                 ui.label(RichText::new(hotkey_label(&current)).monospace().strong());
-                if ui.small_button("Change…").clicked() {
-                    // Release our hotkeys so the key press reaches this window.
-                    self.unregister_hotkeys();
-                    self.hk_error = None;
+                if ui.add_enabled(self.capturing.is_none(), egui::Button::new("Change…").small()).clicked() {
+                    // Release the agent's hotkeys so the key press reaches this window.
+                    let _ = self.request("hotkeys off");
+                    self.local_error = None;
                     self.capturing = Some(which);
                 }
             }
@@ -302,32 +282,40 @@ impl SwiftApp {
 }
 
 impl eframe::App for SwiftApp {
-    /// Runs even while the window is hidden in the tray.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        while let Ok(cmd) = self.ui_rx.try_recv() {
-            match cmd {
-                UiCmd::Show => self.show_window(ctx),
-                UiCmd::Quit => {
-                    self.show_window(ctx);
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                }
-            }
+        if self.agent_gone.load(Ordering::SeqCst) {
+            // Agent quit (tray "Quit") or crashed: nothing left to control.
+            self.to_tray = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
         }
-        let st = self.ctl.status();
-        let recording = matches!(st.state, RecState::Recording | RecState::Starting);
-        let (rec_label, clip_label) = (hotkey_label(&self.settings.hotkey), hotkey_label(&self.settings.clip_hotkey));
-        if let Some(t) = &mut self.tray {
-            t.update(recording, st.replay_active, &rec_label, &clip_label);
+        let (capturing_display, focus, has_tray) = {
+            let mut g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            let f = g.info.focus;
+            g.info.focus = false;
+            (g.status.capturing_display, f, g.info.has_tray)
+        };
+        self.update_exclusion(capturing_display);
+        if focus {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            native_show();
         }
-        if self.settings.minimize_to_tray && !self.hidden && ctx.input(|i| i.viewport().minimized == Some(true)) {
-            self.hide_to_tray(ctx);
+        if self.settings.minimize_to_tray && has_tray && ctx.input(|i| i.viewport().minimized == Some(true)) {
+            self.close_to_tray(ctx);
+        }
+        if ctx.input(|i| i.viewport().close_requested()) && self.settings.minimize_to_tray && has_tray {
+            self.to_tray = true;
         }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.handle_hotkey_capture(&ctx);
-        let st = self.ctl.status();
+        let (st, info) = {
+            let g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            (g.status.clone(), g.info.clone())
+        };
         let busy = st.state != RecState::Idle;
         let recording = st.state == RecState::Recording;
 
@@ -340,6 +328,8 @@ impl eframe::App for SwiftApp {
                     if blink { RED } else { RED.gamma_multiply(0.35) }
                 } else if st.replay_active {
                     GREEN
+                } else if st.replay_paused.is_some() {
+                    AMBER
                 } else {
                     Color32::from_gray(110)
                 };
@@ -347,14 +337,25 @@ impl eframe::App for SwiftApp {
                 ui.label(RichText::new("Swift").size(20.0).strong());
                 if st.replay_active {
                     ui.label(
-                        RichText::new(format!("REPLAY {:.0}/{} s", st.replay_buffered.min(self.settings.replay_secs as f32), self.settings.replay_secs))
-                            .small()
-                            .color(GREEN),
+                        RichText::new(format!(
+                            "REPLAY {:.0}/{} s",
+                            st.replay_buffered.min(self.settings.replay_secs as f32),
+                            self.settings.replay_secs
+                        ))
+                        .small()
+                        .color(GREEN),
                     );
+                } else if let Some(r) = &st.replay_paused {
+                    ui.label(RichText::new(format!("REPLAY PAUSED · {r}")).small().color(AMBER));
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if self.tray.is_some() && ui.button("Hide to tray").clicked() {
-                        self.hide_to_tray(&ctx);
+                    if info.has_tray
+                        && ui
+                            .button("Hide to tray")
+                            .on_hover_text("Closes this window (freeing its memory); Swift keeps running in the tray")
+                            .clicked()
+                    {
+                        self.close_to_tray(&ctx);
                     }
                 });
             });
@@ -409,6 +410,23 @@ impl eframe::App for SwiftApp {
                         });
                         ui.end_row();
 
+                        ui.label("Codec");
+                        egui::ComboBox::from_id_salt("codec")
+                            .selected_text(self.settings.codec.label())
+                            .width(200.0)
+                            .show_ui(ui, |ui| {
+                                for c in Codec::ALL {
+                                    ui.selectable_value(&mut self.settings.codec, c, c.label());
+                                }
+                            })
+                            .response
+                            .on_hover_text(
+                                "HEVC: same quality in ~1/3 less space and replay RAM. \
+                                 Windows needs the free \"HEVC Video Extensions\" to play it, \
+                                 and some sites/apps (e.g. Discord previews) don't support it.",
+                            );
+                        ui.end_row();
+
                         ui.label("Encoder preset");
                         egui::ComboBox::from_id_salt("preset")
                             .selected_text(self.settings.preset.label())
@@ -439,6 +457,14 @@ impl eframe::App for SwiftApp {
                                 );
                             }
                         });
+                        ui.end_row();
+
+                        ui.label("Efficiency");
+                        ui.checkbox(&mut self.settings.vfr, "Skip unchanged frames").on_hover_text(
+                            "When nothing on screen changes, Swift doesn't re-encode the same picture. \
+                             Saves GPU/battery on the desktop and in menus; games change every frame anyway. \
+                             Files get a variable frame rate (a few video editors handle that poorly).",
+                        );
                         ui.end_row();
 
                         ui.label("Audio");
@@ -475,10 +501,22 @@ impl eframe::App for SwiftApp {
 
                     ui.label("");
                     ui.label(
-                        RichText::new(format!("Uses ≈{} MB of RAM, ~1% CPU while on.", config::replay_memory_mb(&self.settings)))
+                        RichText::new(format!("Uses ≈{} MB of RAM while on.", config::replay_memory_mb(&self.settings)))
                             .weak()
                             .small(),
                     );
+                    ui.end_row();
+
+                    ui.label("Run");
+                    ui.vertical(|ui| {
+                        ui.checkbox(&mut self.settings.replay_games_only, "Only while a fullscreen game is open")
+                            .on_hover_text(
+                                "Starts when a fullscreen/borderless game (e.g. Valorant) is in front and keeps \
+                                 running 2 minutes after you alt-tab away. Saves GPU and battery the rest of the time.",
+                            );
+                        ui.checkbox(&mut self.settings.pause_on_battery, "Pause on battery power");
+                        ui.label(RichText::new("Always paused while the screen is locked or off.").weak().small());
+                    });
                     ui.end_row();
 
                     ui.label("Save clip key");
@@ -527,12 +565,16 @@ impl eframe::App for SwiftApp {
 
                     ui.label("Tray");
                     ui.add_enabled(
-                        self.tray.is_some(),
-                        egui::Checkbox::new(&mut self.settings.minimize_to_tray, "Minimize to tray"),
+                        info.has_tray,
+                        egui::Checkbox::new(&mut self.settings.minimize_to_tray, "Close / minimize to tray"),
+                    )
+                    .on_hover_text(
+                        "Closing or minimizing the window keeps Swift (and instant replay) running in the tray, \
+                         and frees the ~100 MB the window itself uses.",
                     );
                     ui.end_row();
                 });
-                if let Some(e) = &self.hk_error {
+                for e in [info.hotkey_error.as_ref(), self.local_error.as_ref()].into_iter().flatten() {
                     ui.label(RichText::new(e).color(RED).small());
                 }
             });
@@ -555,7 +597,10 @@ impl eframe::App for SwiftApp {
                     .min_size(Vec2::new(w, 40.0));
                 if ui.add_enabled(enabled, btn).clicked() {
                     self.persist();
-                    self.ctl.send(if recording { Command::Stop } else { Command::Start });
+                    if !recording && matches!(self.settings.source, SourceSel::Monitor(_)) {
+                        self.update_exclusion(true); // before the first frame is captured
+                    }
+                    let _ = self.request(if recording { "cmd stop" } else { "cmd start" });
                 }
 
                 let clip_text = if st.saving_clip {
@@ -568,10 +613,10 @@ impl eframe::App for SwiftApp {
                     .min_size(Vec2::new(w, 32.0));
                 if ui
                     .add_enabled(st.replay_active && !st.saving_clip, clip_btn)
-                    .on_disabled_hover_text("Turn on Instant Replay first")
+                    .on_disabled_hover_text("Instant replay isn't running")
                     .clicked()
                 {
-                    self.ctl.send(Command::SaveClip);
+                    let _ = self.request("cmd clip");
                 }
 
                 ui.add_space(4.0);
@@ -584,12 +629,7 @@ impl eframe::App for SwiftApp {
                             .weak()
                             .small(),
                     );
-                    ctx.request_repaint_after(Duration::from_millis(250));
-                } else if st.replay_active {
-                    // Keep the buffer counter fresh while it fills up.
-                    if st.replay_buffered < self.settings.replay_secs as f32 || st.saving_clip {
-                        ctx.request_repaint_after(Duration::from_millis(500));
-                    }
+                    ctx.request_repaint_after(Duration::from_millis(500));
                 }
             });
 
@@ -612,9 +652,67 @@ impl eframe::App for SwiftApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if self.capturing.is_some() {
+            let _ = self.request("hotkeys on");
+        }
+        self.capturing = None;
         self.persist();
-        // Stops an active recording and finalizes the MP4 before the process exits.
-        self.ctl.shutdown();
+        if !self.to_tray && !self.agent_gone.load(Ordering::SeqCst) {
+            // Closing the window without "close to tray" quits Swift (the agent
+            // finalizes any recording first).
+            let _ = self.request("quit");
+        }
+    }
+}
+
+/// Entry point of the window process.
+pub fn run_ui() {
+    use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
+    use windows::Win32::System::Threading::CreateMutexW;
+    use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+    use windows::core::{HSTRING, w};
+
+    unsafe {
+        let m = CreateMutexW(None, true, w!("Local\\Swift.ScreenRecorder.UI"));
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            return; // the agent focuses the existing window
+        }
+        std::mem::forget(m);
+    }
+    let client = Client::connect(Duration::from_secs(2)).or_else(|| {
+        // Started on its own: bring up the agent in the background, then connect.
+        let exe = std::env::current_exe().ok()?;
+        std::process::Command::new(exe).arg("--background").spawn().ok()?;
+        Client::connect(Duration::from_secs(8))
+    });
+    let Some(client) = client else {
+        unsafe {
+            MessageBoxW(None, w!("Swift could not reach its background process."), w!("Swift"), MB_OK | MB_ICONERROR);
+        }
+        return;
+    };
+
+    let icon = egui::IconData { rgba: crate::icon_gen::icon_rgba(64, false), width: 64, height: 64 };
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("Swift")
+            .with_inner_size([440.0, 820.0])
+            .with_min_inner_size([400.0, 560.0])
+            .with_maximize_button(false)
+            .with_icon(icon),
+        ..Default::default()
+    };
+    let result = eframe::run_native("Swift", options, Box::new(move |cc| Ok(Box::new(SwiftApp::new(cc, client)))));
+    if let Err(e) = result {
+        crate::error!("UI failed: {e}");
+        unsafe {
+            MessageBoxW(
+                None,
+                &HSTRING::from(format!("Swift could not open its window:\n{e}\n\nLog: {}", crate::log::log_path().display())),
+                w!("Swift"),
+                MB_OK | MB_ICONERROR,
+            );
+        }
     }
 }
 
@@ -647,9 +745,8 @@ fn truncate_left(s: &str, n: usize) -> String {
     }
 }
 
-/// Win32 fallback to show our window (e.g. when restored from the tray).
+/// Win32 fallback to bring our window to the front.
 fn native_show() {
-    use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::WindowsAndMessaging::{SW_RESTORE, SetForegroundWindow, ShowWindow};
     let h = OWN_HWND.load(Ordering::SeqCst);
     if h == 0 {

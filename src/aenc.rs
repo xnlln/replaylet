@@ -96,7 +96,7 @@ impl AacEncoder {
                     key: true,
                     time: s.GetSampleTime().unwrap_or(0),
                     duration: s.GetSampleDuration().unwrap_or(1024 * 10_000_000 / AUDIO_RATE as i64),
-                    data: data.into(),
+                    data,
                 });
             }
             Ok(true)

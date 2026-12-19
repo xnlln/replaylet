@@ -6,15 +6,18 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 
 static LOG: Mutex<Option<File>> = Mutex::new(None);
+static TAG: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
 
 pub fn log_path() -> PathBuf {
     crate::util::app_data_dir().join("swift.log")
 }
 
-pub fn init() {
+/// `tag` prefixes each line (e.g. "ui"); only the main process may truncate.
+pub fn init(tag: &'static str, may_truncate: bool) {
+    let _ = TAG.set(tag);
     let path = log_path();
     // Keep the log small: start fresh when it grows past 512 KB.
-    let truncate = std::fs::metadata(&path).map(|m| m.len() > 512 * 1024).unwrap_or(false);
+    let truncate = may_truncate && std::fs::metadata(&path).map(|m| m.len() > 512 * 1024).unwrap_or(false);
     let file = OpenOptions::new()
         .create(true)
         .append(!truncate)
@@ -30,8 +33,15 @@ pub fn init() {
 pub fn write(level: &str, msg: &str) {
     let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
     let line = format!(
-        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03} [{level}] {msg}\n",
-        t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03} [{level}]{} {msg}\n",
+        t.wYear,
+        t.wMonth,
+        t.wDay,
+        t.wHour,
+        t.wMinute,
+        t.wSecond,
+        t.wMilliseconds,
+        TAG.get().map(|t| if t.is_empty() { String::new() } else { format!(" [{t}]") }).unwrap_or_default()
     );
     #[cfg(debug_assertions)]
     eprint!("{line}");
