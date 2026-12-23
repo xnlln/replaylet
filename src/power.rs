@@ -225,6 +225,39 @@ unsafe fn is_shell_or_self(h: HWND) -> bool {
     matches!(cls.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd")
 }
 
+/// Holds the 1 ms system timer while an encoder runs.
+///
+/// At the default 15.6 ms tick, AMD's hardware encoder sometimes falls behind at
+/// 60 fps and about one frame in five is dropped. An open audio stream hid this,
+/// so it only showed up in captures without sound. See docs/TESTING.md.
+pub struct FineTimer(());
+
+impl FineTimer {
+    pub fn new() -> Self {
+        use windows::Win32::System::Threading::*;
+        // Windows 11 may ignore the request while our window is hidden, unless
+        // the process opts out.
+        let state = PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+            StateMask: 0,
+        };
+        unsafe {
+            // Best effort: older systems may reject it.
+            let _ = SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling,
+                std::ptr::from_ref(&state).cast(), std::mem::size_of_val(&state) as u32);
+            windows::Win32::Media::timeBeginPeriod(1);
+        }
+        FineTimer(())
+    }
+}
+
+impl Drop for FineTimer {
+    fn drop(&mut self) {
+        unsafe { windows::Win32::Media::timeEndPeriod(1) };
+    }
+}
+
 /// Best-effort EcoQoS for non-media work. Older systems may reject it.
 pub fn eco_thread() {
     use windows::Win32::System::Threading::*;

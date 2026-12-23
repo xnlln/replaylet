@@ -44,7 +44,7 @@ More in [Architecture](docs/ARCHITECTURE.md).
 |---|---|
 | CPU | 0.8 to 1.0 % of the whole chip (2.3 to 2.6 % with Valorant running, in an earlier build) |
 | Memory | about 100 MB, of which 40 MB is a 30 s buffer |
-| Dropped frames | 0 of 112,516 in a 37 minute run ([but see this open issue](docs/TESTING.md#known-issue-dropped-frames-that-come-and-go)) |
+| Dropped frames | 0 of 112,516 in a 37 minute run |
 
 Methods, older results and what has *not* been tested are in [Testing](docs/TESTING.md).
 

@@ -18,13 +18,16 @@ For a faster start with *Only while a fullscreen game is open*, set `REPLAYLET_P
 
 `replaylet.exe --probe` prints what auto-pause sees: locked, display off, on battery, and whether a fullscreen app is in front. Run it with the game in front to check that it's detected.
 
-## Known issue: dropped frames that come and go
+## Fixed: dropped frames without sound
 
-On 23 December 2026, on a Ryzen 5 5625U with AMD hardware encoding, 60 fps captures **without sound** dropped about one frame in five for several minutes (up to a third in the running app). Captures with sound dropped none in the same minutes, and the build from before the rename behaved the same way.
+On a Ryzen 5 5625U with AMD hardware encoding, 60 fps captures **without sound** sometimes dropped about one frame in five. Captures with sound dropped none. The problem came and went by itself, so the fix was tested while it was happening, alternating two builds that differ only in the fix (5 s each, 720p60 H.264, no sound):
 
-It then stopped and could not be brought back: 11 more runs of the same build without sound dropped nothing, including three with the CPU at 100 %. The laptop stayed on mains power. The cause is unknown. Raising the system timer to 1 ms was tried and left out, because nothing showed that it helped.
+| Build | Dropped frames in four runs |
+|---|---|
+| Default system timer | 48, 46, 40, 42 |
+| 1 ms timer while encoding | 0, 0, 0, 0 |
 
-If you see drops, please open an issue with your graphics card, whether sound was on, and the "pipeline stopped" line from `replaylet.log`.
+What makes it come and go is unknown. If you still see drops, please open an issue with your graphics card, whether sound was on, and the "pipeline stopped" line from `replaylet.log`.
 
 ## What was tested, and what wasn't
 

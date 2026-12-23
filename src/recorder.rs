@@ -902,6 +902,7 @@ impl Pipeline {
             .spawn(move || {
                 crate::util::com_init_mta();
                 let venc = venc;
+                let _timer = crate::power::FineTimer::new();
                 venc.0.run(frame_rx, htx, sh)
             })
             .map_err(|e| format!("Cannot start thread: {e}"))?;
