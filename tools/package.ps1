@@ -15,7 +15,7 @@ try {
     Compress-Archive -Force -DestinationPath $zip -Path $exe, README.md, LICENSE, THIRD-PARTY-LICENSES.txt
 
     $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
-    "$hash  $(Split-Path $zip -Leaf)" | Set-Content -Encoding ascii "$zip.sha256"
+    "$hash  $(Split-Path $zip -Leaf)`n" | Set-Content -Encoding ascii -NoNewline "$zip.sha256"
     Write-Host "Packed $zip"
 } finally {
     Pop-Location
