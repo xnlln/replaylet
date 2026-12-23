@@ -1,4 +1,4 @@
-//! The window (`swift.exe --ui`): a separate process that talks to the agent
+//! The window (`replaylet.exe --ui`): a separate process that talks to the agent
 //! over a pipe and only exists while it is open. Repaints only on input or
 //! when the agent's status changes (checked 4×/s by a background thread).
 
@@ -72,7 +72,7 @@ struct Shared {
     info: AgentInfo,
 }
 
-pub struct SwiftApp {
+pub struct App {
     settings: Settings,
     saved: Settings,
     client: Arc<Mutex<Client>>,
@@ -87,8 +87,8 @@ pub struct SwiftApp {
     to_tray: bool,
 }
 
-impl SwiftApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, client: Client) -> SwiftApp {
+impl App {
+    pub fn new(cc: &eframe::CreationContext<'_>, client: Client) -> App {
         if let Ok(h) = cc.window_handle() {
             if let RawWindowHandle::Win32(w) = h.as_raw() {
                 OWN_HWND.store(w.hwnd.get(), Ordering::SeqCst);
@@ -111,7 +111,7 @@ impl SwiftApp {
         // Status poller: wakes the UI only when something visible changed.
         {
             let (client, shared, gone, ctx) = (client.clone(), shared.clone(), agent_gone.clone(), ctx.clone());
-            let _ = std::thread::Builder::new().name("swift-ui-poll".into()).spawn(move || {
+            let _ = std::thread::Builder::new().name("replaylet-ui-poll".into()).spawn(move || {
                 let mut last = String::new();
                 loop {
                     std::thread::sleep(Duration::from_millis(250));
@@ -137,7 +137,7 @@ impl SwiftApp {
             });
         }
 
-        SwiftApp {
+        App {
             saved: settings.clone(),
             settings,
             client,
@@ -172,7 +172,7 @@ impl SwiftApp {
         }
     }
 
-    /// Close the window but keep Swift running in the tray (frees the UI's memory).
+    /// Close the window but keep Replaylet running in the tray (frees the UI's memory).
     fn close_to_tray(&mut self, ctx: &egui::Context) {
         self.to_tray = true;
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -184,7 +184,7 @@ impl SwiftApp {
         }
         let text = ipc::encode(&config::to_text(&self.settings, true));
         if self.request(&format!("set {text}")).is_none() {
-            self.local_error = Some("Lost connection to the Swift agent.".into());
+            self.local_error = Some("Lost connection to the Replaylet agent.".into());
         }
         self.saved = self.settings.clone();
     }
@@ -281,7 +281,7 @@ impl SwiftApp {
     }
 }
 
-impl eframe::App for SwiftApp {
+impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if self.agent_gone.load(Ordering::SeqCst) {
             // Agent quit (tray "Quit") or crashed: nothing left to control.
@@ -334,7 +334,7 @@ impl eframe::App for SwiftApp {
                     Color32::from_gray(110)
                 };
                 ui.painter().circle_filled(rect.center(), 6.0, c);
-                ui.label(RichText::new("Swift").size(20.0).strong());
+                ui.label(RichText::new("Replaylet").size(20.0).strong());
                 if st.replay_active {
                     ui.label(
                         RichText::new(format!(
@@ -352,7 +352,7 @@ impl eframe::App for SwiftApp {
                     if info.has_tray
                         && ui
                             .button("Hide to tray")
-                            .on_hover_text("Closes this window (freeing its memory); Swift keeps running in the tray")
+                            .on_hover_text("Closes this window (freeing its memory); Replaylet keeps running in the tray")
                             .clicked()
                     {
                         self.close_to_tray(&ctx);
@@ -461,7 +461,7 @@ impl eframe::App for SwiftApp {
 
                         ui.label("Efficiency");
                         ui.checkbox(&mut self.settings.vfr, "Skip unchanged frames").on_hover_text(
-                            "When nothing on screen changes, Swift doesn't re-encode the same picture. \
+                            "When nothing on screen changes, Replaylet doesn't re-encode the same picture. \
                              Saves GPU/battery on the desktop and in menus; games change every frame anyway. \
                              Files get a variable frame rate (a few video editors handle that poorly).",
                         );
@@ -569,7 +569,7 @@ impl eframe::App for SwiftApp {
                         egui::Checkbox::new(&mut self.settings.minimize_to_tray, "Close / minimize to tray"),
                     )
                     .on_hover_text(
-                        "Closing or minimizing the window keeps Swift (and instant replay) running in the tray, \
+                        "Closing or minimizing the window keeps Replaylet (and instant replay) running in the tray, \
                          and frees the ~100 MB the window itself uses.",
                     );
                     ui.end_row();
@@ -658,7 +658,7 @@ impl eframe::App for SwiftApp {
         self.capturing = None;
         self.persist();
         if !self.to_tray && !self.agent_gone.load(Ordering::SeqCst) {
-            // Closing the window without "close to tray" quits Swift (the agent
+            // Closing the window without "close to tray" quits Replaylet (the agent
             // finalizes any recording first).
             let _ = self.request("quit");
         }
@@ -673,7 +673,7 @@ pub fn run_ui() {
     use windows::core::{HSTRING, w};
 
     unsafe {
-        let m = CreateMutexW(None, true, w!("Local\\Swift.ScreenRecorder.UI"));
+        let m = CreateMutexW(None, true, w!("Local\\Replaylet.ScreenRecorder.UI"));
         if GetLastError() == ERROR_ALREADY_EXISTS {
             return; // the agent focuses the existing window
         }
@@ -687,7 +687,7 @@ pub fn run_ui() {
     });
     let Some(client) = client else {
         unsafe {
-            MessageBoxW(None, w!("Swift could not reach its background process."), w!("Swift"), MB_OK | MB_ICONERROR);
+            MessageBoxW(None, w!("Replaylet could not reach its background process."), w!("Replaylet"), MB_OK | MB_ICONERROR);
         }
         return;
     };
@@ -695,21 +695,21 @@ pub fn run_ui() {
     let icon = egui::IconData { rgba: crate::icon_gen::icon_rgba(64, false), width: 64, height: 64 };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Swift")
+            .with_title("Replaylet")
             .with_inner_size([440.0, 820.0])
             .with_min_inner_size([400.0, 560.0])
             .with_maximize_button(false)
             .with_icon(icon),
         ..Default::default()
     };
-    let result = eframe::run_native("Swift", options, Box::new(move |cc| Ok(Box::new(SwiftApp::new(cc, client)))));
+    let result = eframe::run_native("Replaylet", options, Box::new(move |cc| Ok(Box::new(App::new(cc, client)))));
     if let Err(e) = result {
         crate::error!("UI failed: {e}");
         unsafe {
             MessageBoxW(
                 None,
-                &HSTRING::from(format!("Swift could not open its window:\n{e}\n\nLog: {}", crate::log::log_path().display())),
-                w!("Swift"),
+                &HSTRING::from(format!("Replaylet could not open its window:\n{e}\n\nLog: {}", crate::log::log_path().display())),
+                w!("Replaylet"),
                 MB_OK | MB_ICONERROR,
             );
         }
@@ -756,5 +756,36 @@ fn native_show() {
         let hwnd = HWND(h as _);
         let _ = ShowWindow(hwnd, SW_RESTORE);
         let _ = SetForegroundWindow(hwnd);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_offered_key_works_as_a_global_hotkey() {
+        for &key in egui::Key::ALL {
+            if let Some((token, _)) = key_token(key) {
+                assert!(format!("Ctrl+{token}").parse::<HotKey>().is_ok(), "{token}");
+            }
+        }
+    }
+
+    #[test]
+    fn keys_used_for_typing_need_a_modifier() {
+        assert_eq!(key_token(egui::Key::R), Some(("R".into(), true)));
+        assert_eq!(key_token(egui::Key::Space), Some(("Space".into(), true)));
+        assert_eq!(key_token(egui::Key::F9), Some(("F9".into(), false)));
+        assert_eq!(key_token(egui::Key::Enter), None);
+    }
+
+    #[test]
+    fn long_text_is_shortened_without_splitting_characters() {
+        assert_eq!(truncate("héllo wörld", 6), "héllo…");
+        assert_eq!(truncate_left("C:/vidéos/clips", 6), "…clips");
+        assert_eq!(truncate("short", 5), "short");
+        assert_eq!(hotkey_label("Ctrl+Shift+KeyR"), "Ctrl+Shift+R");
+        assert_eq!((fmt_len(30), fmt_len(120), fmt_len(90)), ("30 s".into(), "2 min".into(), "90 s".into()));
     }
 }

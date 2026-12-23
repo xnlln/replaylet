@@ -40,10 +40,10 @@ pub fn local_timestamp() -> String {
     )
 }
 
-/// `%APPDATA%\Swift` (created on demand). Falls back to the exe folder.
+/// `%APPDATA%\Replaylet` (created on demand). Falls back to the exe folder.
 pub fn app_data_dir() -> PathBuf {
     let dir = std::env::var_os("APPDATA")
-        .map(|p| PathBuf::from(p).join("Swift"))
+        .map(|p| PathBuf::from(p).join("Replaylet"))
         .unwrap_or_else(|| exe_dir());
     let _ = std::fs::create_dir_all(&dir);
     dir
@@ -56,7 +56,7 @@ pub fn exe_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-/// The user's Videos folder + `\Swift`.
+/// The user's Videos folder + `\Replaylet`.
 pub fn default_output_dir() -> PathBuf {
     use windows::Win32::UI::Shell::{FOLDERID_Videos, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
     unsafe {
@@ -64,12 +64,12 @@ pub fn default_output_dir() -> PathBuf {
             let s = p.to_string().unwrap_or_default();
             windows::Win32::System::Com::CoTaskMemFree(Some(p.0 as _));
             if !s.is_empty() {
-                return PathBuf::from(s).join("Swift");
+                return PathBuf::from(s).join("Replaylet");
             }
         }
     }
     std::env::var_os("USERPROFILE")
-        .map(|p| PathBuf::from(p).join("Videos").join("Swift"))
+        .map(|p| PathBuf::from(p).join("Videos").join("Replaylet"))
         .unwrap_or_else(exe_dir)
 }
 

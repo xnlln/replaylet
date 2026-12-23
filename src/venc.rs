@@ -64,7 +64,7 @@ fn set_codec_bool(codec: &ICodecAPI, key: &windows::core::GUID, v: bool) -> bool
 
 impl VideoEncoder {
     pub fn new(gpu: &Gpu, c: &VencConfig) -> Res<VideoEncoder> {
-        let force_sw = std::env::var_os("SWIFT_FORCE_SOFTWARE").is_some();
+        let force_sw = std::env::var_os("REPLAYLET_FORCE_SOFTWARE").is_some();
         let flags_hw = MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER;
         let flags_sw = MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER;
         let mut last_err = String::from("No H.264 encoder is installed");
@@ -149,7 +149,7 @@ impl VideoEncoder {
                 set_codec(cd, &CODECAPI_AVEncMPVDefaultBPictureCount, 0);
                 // Low-latency mode: no lookahead/reordering, fewer frames held in
                 // the encoder (less VRAM, less work per frame).
-                if std::env::var_os("SWIFT_NO_LOWLATENCY").is_none() {
+                if std::env::var_os("REPLAYLET_NO_LOWLATENCY").is_none() {
                     set_codec_bool(cd, &CODECAPI_AVLowLatencyMode, true);
                 }
             }

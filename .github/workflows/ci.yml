@@ -1,0 +1,30 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: Test (${{ matrix.host }})
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # Releases are built with gnu; msvc is what most Rust users have.
+        host: [x86_64-pc-windows-gnu, x86_64-pc-windows-msvc]
+    env:
+      RUSTUP_TOOLCHAIN: stable-${{ matrix.host }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal --component clippy --no-self-update
+      # Fail on likely bugs. Style suggestions change with every Rust release.
+      - run: cargo clippy --locked --all-targets -- -D clippy::correctness -D clippy::suspicious
+      - run: cargo test --locked

@@ -1,8 +1,11 @@
 [package]
-name = "swift"
+name = "replaylet"
 version = "0.1.0"
 edition = "2024"
-description = "Swift - a tiny hardware-accelerated screen recorder for Windows"
+description = "Tiny screen recorder for Windows with instant replay"
+license = "MIT"
+repository = "https://github.com/xnlln/replaylet"
+publish = false
 build = "build.rs"
 
 [dependencies]

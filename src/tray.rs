@@ -31,7 +31,7 @@ impl Tray {
     pub fn create(ctl: Sender<Command>, on_ui: Arc<dyn Fn(UiCmd) + Send + Sync>) -> Option<Tray> {
         let toggle = MenuItem::with_id("toggle", "Start recording", true, None);
         let clip = MenuItem::with_id("clip", "Save replay clip", false, None);
-        let show = MenuItem::with_id("show", "Show Swift", true, None);
+        let show = MenuItem::with_id("show", "Show Replaylet", true, None);
         let quit = MenuItem::with_id("quit", "Quit", true, None);
         let menu = Menu::new();
         menu.append_items(&[&toggle, &clip, &show, &PredefinedMenuItem::separator(), &quit]).ok()?;
@@ -64,7 +64,7 @@ impl Tray {
         let mut b = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
             .with_menu_on_left_click(false)
-            .with_tooltip("Swift – ready");
+            .with_tooltip("Replaylet – ready");
         if let Some(i) = icon(false) {
             b = b.with_icon(i);
         }
@@ -89,9 +89,9 @@ impl Tray {
         self.clip.set_text(format!("Save replay clip\t{clip_key}"));
         self.clip.set_enabled(replay);
         let tip = match (recording, replay) {
-            (true, _) => "Swift – recording".to_string(),
-            (false, true) => format!("Swift – instant replay on ({clip_key} saves a clip)"),
-            (false, false) => "Swift – ready".to_string(),
+            (true, _) => "Replaylet – recording".to_string(),
+            (false, true) => format!("Replaylet – instant replay on ({clip_key} saves a clip)"),
+            (false, false) => "Replaylet – ready".to_string(),
         };
         let _ = self.icon.set_tooltip(Some(tip));
         if icon_changed {

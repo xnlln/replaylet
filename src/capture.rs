@@ -583,3 +583,23 @@ impl Converter {
         Ok(Some(sample))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::output_size;
+
+    #[test]
+    fn output_keeps_the_shape_of_the_source() {
+        assert_eq!(output_size(1920, 1080, 1080), (1920, 1080));
+        assert_eq!(output_size(3840, 2160, 720), (1280, 720));
+        assert_eq!(output_size(1920, 1200, 1080), (1728, 1080));
+    }
+
+    #[test]
+    fn output_width_is_always_something_an_encoder_accepts() {
+        for (w, h) in [(0, 0), (1, 5000), (9999, 1), (5120, 1440), (333, 777)] {
+            let (ow, _) = output_size(w, h, 1080);
+            assert!((320..=2560).contains(&ow) && ow % 16 == 0, "{w}x{h} -> {ow}");
+        }
+    }
+}

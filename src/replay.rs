@@ -260,7 +260,7 @@ pub fn run(rx: Receiver<HubMsg>, buffer: Arc<Mutex<Buffer>>, events: Sender<Comm
                 };
                 let on_failure = events.clone();
                 let events = events.clone();
-                let spawn = std::thread::Builder::new().name("swift-clip".into()).spawn(move || {
+                let spawn = std::thread::Builder::new().name("replaylet-clip".into()).spawn(move || {
                     crate::power::eco_thread();
                     crate::util::com_init_mta();
                     let r = match ring.clip(secs) {
@@ -324,7 +324,17 @@ fn finish(r: Rec) -> RecResult {
     }
 }
 
+/// Writes a clip. If that fails (disk full, drive unplugged), the unplayable
+/// partial file is removed.
 fn write_clip(path: &PathBuf, fmt: &Formats, packets: impl Iterator<Item = Packet>) -> Res<(PathBuf, f64)> {
+    let r = write_packets(path, fmt, packets);
+    if r.is_err() {
+        let _ = std::fs::remove_file(path);
+    }
+    r
+}
+
+fn write_packets(path: &PathBuf, fmt: &Formats, packets: impl Iterator<Item = Packet>) -> Res<(PathBuf, f64)> {
     let mut m = Muxer::create(path, fmt)?;
     for p in packets {
         m.write(&p)?;
@@ -363,6 +373,19 @@ mod tests {
         assert_eq!(saved[1].data, b);
         assert_eq!(ring.buffered_ms(), 2000);
         assert!(ring.clip(2).unwrap().all(|p| p.data == a));
+    }
+
+    #[test]
+    fn a_failed_clip_leaves_no_file_behind() {
+        let path = std::env::temp_dir().join(format!("replaylet-test-{}.mp4", std::process::id()));
+        std::fs::write(&path, b"partial").unwrap();
+        // No keyframe was encoded yet, so the MP4 cannot be written.
+        let fmt = Formats {
+            width: 1280, height: 720, fps: 30, kbps: 5000,
+            codec: crate::config::Codec::H264, video_header: Vec::new(), audio: None,
+        };
+        assert!(write_clip(&path, &fmt, std::iter::empty()).is_err());
+        assert!(!path.exists());
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! Tiny file logger: `%APPDATA%\Swift\swift.log`. No external crates.
+//! Tiny file logger: `%APPDATA%\Replaylet\replaylet.log`. No external crates.
 
 use std::fs::{File, OpenOptions};
 use std::io::Write;
@@ -9,7 +9,7 @@ static LOG: Mutex<Option<File>> = Mutex::new(None);
 static TAG: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
 
 pub fn log_path() -> PathBuf {
-    crate::util::app_data_dir().join("swift.log")
+    crate::util::app_data_dir().join("replaylet.log")
 }
 
 /// `tag` prefixes each line (e.g. "ui"); only the main process may truncate.

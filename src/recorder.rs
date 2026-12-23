@@ -163,7 +163,7 @@ impl Controller {
         let settings = Arc::new(Mutex::new(settings));
         let (st, se, tx2) = (status.clone(), settings.clone(), tx.clone());
         let thread = std::thread::Builder::new()
-            .name("swift-controller".into())
+            .name("replaylet-controller".into())
             .spawn(move || Ctl::new(st, se, notify, tx2).run(rx))
             .ok();
         Controller { tx, status, settings, thread }
@@ -444,7 +444,7 @@ impl Ctl {
         if !replay {
             // Holding an encoder while paused costs memory and an encoder
             // session. Opt in only for games-only mode, never lock/display off.
-            if self.paused.as_deref() != Some(WAIT_GAME) || std::env::var_os("SWIFT_PREWARM").is_none() {
+            if self.paused.as_deref() != Some(WAIT_GAME) || std::env::var_os("REPLAYLET_PREWARM").is_none() {
                 self.prepared = None;
             } else if self.prepared.as_ref().is_none_or(|p| p.cfg != want) {
                 self.prepared = None;
@@ -638,6 +638,9 @@ impl Ctl {
             return;
         };
         if let Err(e) = check_writable(&s.output_dir) {
+            if s.clip_sound {
+                beep(false);
+            }
             self.set(|st| {
                 st.message = e;
                 st.is_error = true;
@@ -759,7 +762,7 @@ fn resolve_target(sel: &SourceSel) -> Res<Target> {
 
 fn check_writable(dir: &PathBuf) -> Res<()> {
     std::fs::create_dir_all(dir).map_err(|e| format!("Cannot create output folder {}: {e}", dir.display()))?;
-    let probe = dir.join(".swift_write_test");
+    let probe = dir.join(".replaylet_write_test");
     std::fs::write(&probe, b"ok").map_err(|e| format!("Output folder is not writable ({}): {e}", dir.display()))?;
     let _ = std::fs::remove_file(probe);
     Ok(())
@@ -889,13 +892,13 @@ impl Pipeline {
         let buffer = Arc::new(Mutex::new(replay::Buffer::new(formats, keep)));
         let output = replay::Output { buffer: buffer.clone(), writer: hub_tx.clone(), shared: shared.clone() };
         let hub_thread = std::thread::Builder::new()
-            .name("swift-hub".into())
+            .name("replaylet-hub".into())
             .spawn(move || replay::run(hub_rx, buffer, events, sh))
             .map_err(|e| format!("Cannot start thread: {e}"))?;
 
         let (venc, sh, htx) = (SendBox(venc), shared.clone(), output.clone());
         let venc_thread = std::thread::Builder::new()
-            .name("swift-encoder".into())
+            .name("replaylet-encoder".into())
             .spawn(move || {
                 crate::util::com_init_mta();
                 let venc = venc;
@@ -908,7 +911,7 @@ impl Pipeline {
                 let (a, sh, htx) = (SendBox(a), shared.clone(), output.clone());
                 let (sys, mic) = (s.system_audio, s.microphone);
                 std::thread::Builder::new()
-                    .name("swift-audio".into())
+                    .name("replaylet-audio".into())
                     .spawn(move || {
                         let a = a;
                         crate::audio::run(sys, mic, t0, sh, a.0, htx)
@@ -920,7 +923,7 @@ impl Pipeline {
 
         let (cap, sh) = (SendBox(capturer), shared.clone());
         let capture_thread = std::thread::Builder::new()
-            .name("swift-capture".into())
+            .name("replaylet-capture".into())
             .spawn(move || {
                 crate::util::com_init_mta();
                 let cap = cap;
@@ -972,7 +975,7 @@ impl Pipeline {
 }
 
 /// Headless test, logs the outcome (exit code 0 = ok):
-/// `swift.exe --selftest [seconds] [--clip SECS] [--fps N] [--height N]
+/// `replaylet.exe --selftest [seconds] [--clip SECS] [--fps N] [--height N]
 ///            [--window TITLE] [--mic] [--no-audio] [--out DIR]`
 /// Without `--clip` it records `seconds`; with `--clip` it runs instant
 /// replay for `seconds`, then saves a clip of the last SECS seconds.

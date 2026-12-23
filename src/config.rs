@@ -1,5 +1,5 @@
-//! Settings, persisted as a tiny `key=value` file at `%APPDATA%\Swift\swift.ini`
-//! (or next to the exe when a `swift.ini` already exists there = portable mode).
+//! Settings, persisted as a tiny `key=value` file at `%APPDATA%\Replaylet\replaylet.ini`
+//! (or next to the exe when a `replaylet.ini` already exists there = portable mode).
 
 use std::path::PathBuf;
 
@@ -132,7 +132,6 @@ impl Default for Settings {
     }
 }
 
-/// Recommended H.264 bitrate for screen content.
 /// Replay lengths offered in the UI (seconds).
 pub const REPLAY_CHOICES: [u32; 6] = [10, 15, 30, 60, 120, 300];
 
@@ -142,6 +141,7 @@ pub fn replay_memory_mb(s: &Settings) -> u32 {
     (kbps as u64 * (s.replay_secs as u64 + 2) / 8 / 1000) as u32
 }
 
+/// Recommended H.264 bitrate for screen content.
 pub fn recommended_kbps(height: u32, fps: u32) -> u32 {
     match (height >= 1080, fps >= 60) {
         (true, false) => 8_000,
@@ -164,11 +164,11 @@ impl Settings {
 }
 
 pub fn config_path() -> PathBuf {
-    let portable = crate::util::exe_dir().join("swift.ini");
+    let portable = crate::util::exe_dir().join("replaylet.ini");
     if portable.exists() {
         portable
     } else {
-        crate::util::app_data_dir().join("swift.ini")
+        crate::util::app_data_dir().join("replaylet.ini")
     }
 }
 
@@ -236,7 +236,7 @@ pub fn to_text(s: &Settings, with_window: bool) -> String {
         SourceSel::Window { .. } => 0,
     };
     let mut t = format!(
-        "# Swift screen recorder settings\nmonitor={monitor}\nheight={}\nfps={}\nbitrate_kbps={}\npreset={}\ncodec={}\nvfr={}\nsystem_audio={}\nmicrophone={}\nshow_cursor={}\noutput_dir={}\nhotkey={}\nminimize_to_tray={}\nreplay_enabled={}\nreplay_secs={}\nclip_hotkey={}\nclip_sound={}\npause_on_battery={}\nreplay_games_only={}\n",
+        "# Replaylet screen recorder settings\nmonitor={monitor}\nheight={}\nfps={}\nbitrate_kbps={}\npreset={}\ncodec={}\nvfr={}\nsystem_audio={}\nmicrophone={}\nshow_cursor={}\noutput_dir={}\nhotkey={}\nminimize_to_tray={}\nreplay_enabled={}\nreplay_secs={}\nclip_hotkey={}\nclip_sound={}\npause_on_battery={}\nreplay_games_only={}\n",
         s.height,
         s.fps,
         s.bitrate_kbps,
@@ -260,4 +260,55 @@ pub fn to_text(s: &Settings, with_window: bool) -> String {
         t.push_str(&format!("window_hwnd={hwnd}\nwindow_title={}\n", title.replace(['\n', '\r'], " ")));
     }
     t
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_survive_a_round_trip() {
+        let s = Settings {
+            source: SourceSel::Window { hwnd: 4242, title: "a = b".into() },
+            height: 720,
+            fps: 60,
+            bitrate_kbps: 9_500,
+            preset: Preset::Quality,
+            system_audio: false,
+            microphone: true,
+            show_cursor: false,
+            output_dir: PathBuf::from(r"D:\clips = best"),
+            hotkey: "Ctrl+Shift+KeyR".into(),
+            minimize_to_tray: true,
+            replay_enabled: false,
+            replay_secs: 120,
+            clip_hotkey: "F8".into(),
+            clip_sound: false,
+            codec: Codec::Hevc,
+            vfr: false,
+            pause_on_battery: true,
+            replay_games_only: true,
+        };
+        assert_eq!(from_text(&to_text(&s, true)), s);
+        // The file never stores a window: its handle is meaningless next time.
+        assert_eq!(from_text(&to_text(&s, false)).source, SourceSel::Monitor(0));
+        assert_eq!(from_text(&to_text(&Settings::default(), false)), Settings::default());
+    }
+
+    #[test]
+    fn a_damaged_file_falls_back_to_safe_values() {
+        assert_eq!(from_text("\u{0}garbage\n=\nnope=1\nheight=banana"), Settings::default());
+        let s = from_text("replay_secs=999999\nbitrate_kbps=-5\nfps=1000\noutput_dir=\nhotkey=");
+        assert_eq!((s.replay_secs, s.bitrate_kbps, s.fps), (600, 0, 30));
+        assert_eq!(s.output_dir, Settings::default().output_dir);
+        assert_eq!(s.hotkey, "F9");
+    }
+
+    #[test]
+    fn hevc_uses_two_thirds_of_the_automatic_bitrate_only() {
+        let mut s = Settings { fps: 60, codec: Codec::Hevc, ..Default::default() };
+        assert_eq!(s.effective_kbps(), 8_000);
+        s.bitrate_kbps = 12_000;
+        assert_eq!(s.effective_kbps(), 12_000);
+    }
 }

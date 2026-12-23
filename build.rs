@@ -52,21 +52,48 @@ fn make_ico(sizes: &[u32]) -> Vec<u8> {
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=src/icon_gen.rs");
-    println!("cargo:rerun-if-changed=assets/swift.manifest");
+    println!("cargo:rerun-if-changed=assets/replaylet.manifest");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
-    let ico_path = out.join("swift.ico");
-    std::fs::write(&ico_path, make_ico(&[16, 20, 24, 32, 40, 48, 64])).expect("write ico");
+    let ico_path = out.join("replaylet.ico");
+    std::fs::write(&ico_path, make_ico(&[16, 20, 24, 32, 40, 48, 64, 256])).expect("write ico");
 
     let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap())
         .join("assets")
-        .join("swift.manifest");
+        .join("replaylet.manifest");
     let esc = |p: &PathBuf| p.display().to_string().replace('\\', "/");
-    let rc_path = out.join("swift.rc");
+    let rc_path = out.join("replaylet.rc");
     let mut rc = std::fs::File::create(&rc_path).expect("write rc");
     writeln!(rc, "1 ICON \"{}\"", esc(&ico_path)).unwrap();
+    let var = |name: &str| std::env::var(name).unwrap_or_default();
+    let (major, minor, patch) = (var("CARGO_PKG_VERSION_MAJOR"), var("CARGO_PKG_VERSION_MINOR"), var("CARGO_PKG_VERSION_PATCH"));
+    let version = var("CARGO_PKG_VERSION");
+    writeln!(
+        rc,
+        r#"1 VERSIONINFO
+FILEVERSION {major},{minor},{patch},0
+PRODUCTVERSION {major},{minor},{patch},0
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "FileDescription", "Replaylet"
+            VALUE "ProductName", "Replaylet"
+            VALUE "FileVersion", "{version}"
+            VALUE "ProductVersion", "{version}"
+            VALUE "OriginalFilename", "replaylet.exe"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END"#
+    )
+    .unwrap();
     // MSVC: embed our manifest (PerMonitorV2 DPI, UTF-8, comctl v6).
     // MinGW already links its own default manifest; a second one conflicts,
     // and winit sets DPI awareness at runtime anyway.

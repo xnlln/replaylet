@@ -186,7 +186,7 @@ pub fn on_battery() -> bool {
 }
 
 /// A fullscreen app (game, borderless or exclusive, or a fullscreen video)
-/// is in the foreground. Swift itself and the desktop don't count.
+/// is in the foreground. Replaylet itself and the desktop don't count.
 pub fn fullscreen_app() -> bool {
     unsafe {
         if let Ok(q) = SHQueryUserNotificationState() {

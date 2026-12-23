@@ -1,7 +1,7 @@
 //! Background agent: tray icon, global hotkeys, the capture controller and the
 //! pipe the UI process talks to. It runs a plain Win32 message loop (no UI
-//! framework, no OpenGL), so Swift costs only the capture pipeline's memory
-//! while it sits in the tray. The window is a separate `swift.exe --ui`
+//! framework, no OpenGL), so Replaylet costs only the capture pipeline's memory
+//! while it sits in the tray. The window is a separate `replaylet.exe --ui`
 //! process, started on demand and gone when closed to the tray.
 
 use std::cell::RefCell;
@@ -121,7 +121,7 @@ fn create_message_window() -> Option<HWND> {
         let wc = WNDCLASSW {
             lpfnWndProc: Some(wndproc),
             hInstance: inst.into(),
-            lpszClassName: w!("SwiftAgentMessages"),
+            lpszClassName: w!("ReplayletAgentMessages"),
             ..Default::default()
         };
         RegisterClassW(&wc);
@@ -129,8 +129,8 @@ fn create_message_window() -> Option<HWND> {
         // only top-level windows get WM_CLOSE / WM_QUERYENDSESSION / WM_ENDSESSION.
         CreateWindowExW(
             WINDOW_EX_STYLE(0),
-            w!("SwiftAgentMessages"),
-            w!("Swift agent"),
+            w!("ReplayletAgentMessages"),
+            w!("Replaylet agent"),
             WINDOW_STYLE(0),
             0,
             0,
@@ -210,7 +210,7 @@ pub fn run(open_ui: bool) {
     {
         let (status, settings, ctl_tx, info, tx) = (ctl.status.clone(), ctl.settings.clone(), ctl.sender(), info.clone(), tx.clone());
         let tx2 = tx.clone();
-        let _ = std::thread::Builder::new().name("swift-ipc".into()).spawn(move || {
+        let _ = std::thread::Builder::new().name("replaylet-ipc".into()).spawn(move || {
             crate::power::eco_thread();
             ipc::serve(
                 move |req| {
@@ -268,13 +268,13 @@ pub fn run(open_ui: bool) {
         });
     }
 
-    // A second `swift.exe` launch sets this event to ask us to show the window.
+    // A second `replaylet.exe` launch sets this event to ask us to show the window.
     {
         let tx = tx.clone();
         let name = HSTRING::from(ipc::show_event_name());
         if let Ok(ev) = unsafe { CreateEventW(None, false, false, &name) } {
             let ev = ev.0 as isize;
-            let _ = std::thread::Builder::new().name("swift-show".into()).spawn(move || loop {
+            let _ = std::thread::Builder::new().name("replaylet-show".into()).spawn(move || loop {
                 unsafe { WaitForSingleObject(windows::Win32::Foundation::HANDLE(ev as _), INFINITE) };
                 let _ = tx.send(AgentMsg::ShowUi);
                 wake();
@@ -402,7 +402,7 @@ impl Agent {
                 return;
             }
         }
-        let exe = std::env::current_exe().unwrap_or_else(|_| "swift.exe".into());
+        let exe = std::env::current_exe().unwrap_or_else(|_| "replaylet.exe".into());
         match std::process::Command::new(exe).arg("--ui").spawn() {
             Ok(c) => {
                 unsafe {
@@ -411,7 +411,7 @@ impl Agent {
                 UI_PID.store(c.id(), Ordering::SeqCst);
                 self.ui = Some(c);
             }
-            Err(e) => crate::error!("could not start the Swift window: {e}"),
+            Err(e) => crate::error!("could not start the Replaylet window: {e}"),
         }
     }
 

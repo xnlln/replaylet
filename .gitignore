@@ -1,2 +1,4 @@
 /target
+/dist
+/replaylet.ini
 *.mp4

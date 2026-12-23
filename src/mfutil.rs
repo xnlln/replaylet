@@ -223,3 +223,26 @@ pub fn param_sets(codec: Codec, data: &[u8]) -> Option<Vec<u8>> {
     }
     (found == (1 << wanted.len()) - 1).then_some(out)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_h264_parameter_sets() {
+        // SPS (7) and PPS (8) with both kinds of start code, then a picture (5).
+        let data = [0, 0, 0, 1, 0x67, 1, 2, 0, 0, 1, 0x68, 3, 0, 0, 1, 0x65, 9, 9];
+        let want = vec![0, 0, 0, 1, 0x67, 1, 2, 0, 0, 0, 1, 0x68, 3];
+        assert_eq!(param_sets(Codec::H264, &data), Some(want));
+    }
+
+    #[test]
+    fn an_incomplete_header_is_not_used() {
+        assert_eq!(param_sets(Codec::H264, &[0, 0, 1, 0x67, 1, 2]), None);
+        assert_eq!(param_sets(Codec::H264, &[]), None);
+        assert_eq!(param_sets(Codec::H264, &[0, 0, 1]), None);
+        // HEVC also needs a VPS (32) next to its SPS (33) and PPS (34).
+        assert_eq!(param_sets(Codec::Hevc, &[0, 0, 1, 33 << 1, 1, 0, 0, 1, 34 << 1, 1]), None);
+        assert!(param_sets(Codec::Hevc, &[0, 0, 1, 32 << 1, 1, 0, 0, 1, 33 << 1, 1, 0, 0, 1, 34 << 1, 1]).is_some());
+    }
+}

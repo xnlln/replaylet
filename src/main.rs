@@ -1,4 +1,4 @@
-//! Swift — a tiny hardware-accelerated screen recorder for Windows 10/11.
+//! Replaylet — a tiny hardware-accelerated screen recorder for Windows 10/11.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod aenc;
@@ -37,7 +37,7 @@ fn main() {
         return;
     }
     log::init("", true);
-    info!("Swift {} starting", env!("CARGO_PKG_VERSION"));
+    info!("Replaylet {} starting", env!("CARGO_PKG_VERSION"));
 
     if args.first().map(|a| a == "--selftest").unwrap_or(false) {
         std::process::exit(recorder::selftest(&args[1..]));
@@ -60,7 +60,7 @@ fn main() {
 
     // Single instance: a second launch asks the running agent to show its window.
     unsafe {
-        let mutex = CreateMutexW(None, true, w!("Local\\Swift.ScreenRecorder.SingleInstance"));
+        let mutex = CreateMutexW(None, true, w!("Local\\Replaylet.ScreenRecorder.SingleInstance"));
         if GetLastError() == ERROR_ALREADY_EXISTS {
             if let Ok(ev) = OpenEventW(EVENT_MODIFY_STATE, false, &HSTRING::from(ipc::show_event_name())) {
                 let _ = SetEvent(ev);
@@ -73,5 +73,5 @@ fn main() {
 
     // `--background`: start in the tray only (e.g. for autostart).
     agent::run(!args.iter().any(|a| a == "--background"));
-    info!("Swift exiting");
+    info!("Replaylet exiting");
 }

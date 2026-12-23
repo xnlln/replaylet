@@ -2,7 +2,7 @@
 //!
 //! The agent (tray, hotkeys, capture) is the long-lived process; the window
 //! is a separate process that only exists while it is open, so the ~100 MB
-//! the UI's OpenGL driver costs is freed when Swift sits in the tray.
+//! the UI's OpenGL driver costs is freed when Replaylet sits in the tray.
 //!
 //! One request line -> one reply line. Multi-line payloads (settings) encode
 //! '\n' as US (0x1f); status fields are separated by RS (0x1e).
@@ -35,14 +35,14 @@ const RS: char = '\u{1e}';
 pub fn pipe_name() -> String {
     let mut sid = 0u32;
     let _ = unsafe { ProcessIdToSessionId(std::process::id(), &mut sid) };
-    format!(r"\\.\pipe\Swift.Agent.{sid}")
+    format!(r"\\.\pipe\Replaylet.Agent.{sid}")
 }
 
 /// Named event a second launch sets to ask the agent to show its window.
 pub fn show_event_name() -> String {
     let mut sid = 0u32;
     let _ = unsafe { ProcessIdToSessionId(std::process::id(), &mut sid) };
-    format!(r"Local\Swift.ShowUI.{sid}")
+    format!(r"Local\Replaylet.ShowUI.{sid}")
 }
 
 pub fn encode(s: &str) -> String {
@@ -254,12 +254,63 @@ impl Client {
     }
 
     pub fn request(&mut self, req: &str) -> Res<String> {
-        self.w.write_all(format!("{req}\n").as_bytes()).map_err(|e| format!("Swift agent: {e}"))?;
+        self.w.write_all(format!("{req}\n").as_bytes()).map_err(|e| format!("Replaylet agent: {e}"))?;
         let mut line = String::new();
         match self.r.read_line(&mut line) {
-            Ok(0) => Err("Swift agent closed the connection".into()),
+            Ok(0) => Err("Replaylet agent closed the connection".into()),
             Ok(_) => Ok(line.trim_end_matches(['\r', '\n']).to_string()),
-            Err(e) => Err(format!("Swift agent: {e}")),
+            Err(e) => Err(format!("Replaylet agent: {e}")),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_survives_the_pipe() {
+        let st = Status {
+            state: RecState::Recording,
+            started: Some(Instant::now()),
+            message: "Saved: a=b\nsecond line".into(),
+            is_error: true,
+            encoder: "AMDh264Encoder (H.264, hardware)".into(),
+            last_file: Some(PathBuf::from(r"D:\my clips\x=1.mp4")),
+            frames: 360,
+            dropped: 2,
+            out_size: (1920, 1080),
+            replay_active: true,
+            replay_buffered: 30.0,
+            saving_clip: true,
+            capturing_display: true,
+            ..Default::default()
+        };
+        let info = AgentInfo { hotkey_error: Some("F9 is taken".into()), has_tray: true, focus: true };
+        let line = status_line(&st, &info);
+        assert!(!line.contains(['\n', '\r']), "a reply must stay on one line");
+
+        let (got, got_info) = parse_status(&line);
+        assert!(got_info == info);
+        assert_eq!(got.state, RecState::Recording);
+        assert_eq!(got.message, "Saved: a=b second line");
+        assert_eq!((got.is_error, got.saving_clip, got.capturing_display), (true, true, true));
+        assert_eq!((got.frames, got.dropped, got.out_size), (360, 2, (1920, 1080)));
+        assert_eq!((got.encoder, got.last_file), (st.encoder, st.last_file));
+    }
+
+    #[test]
+    fn settings_text_travels_as_one_line() {
+        let text = "a=1\nb=2\n";
+        assert!(!encode(text).contains('\n'));
+        assert_eq!(decode(&encode(text)), text);
+        assert_eq!(decode(&encode("a=1\r\nb=2")), "a=1\nb=2");
+    }
+
+    #[test]
+    fn nonsense_from_the_pipe_is_ignored() {
+        let (st, info) = parse_status("state=dancing\u{1e}fr=many\u{1e}sz=big\u{1e}???");
+        assert_eq!((st.state, st.frames, st.out_size), (RecState::Idle, 0, (0, 0)));
+        assert!(info == AgentInfo::default());
     }
 }

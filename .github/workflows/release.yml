@@ -1,0 +1,29 @@
+name: Release
+
+# Push a tag such as v0.1.0 to build the exe and open a draft release.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    env:
+      RUSTUP_TOOLCHAIN: stable-x86_64-pc-windows-gnu
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal --no-self-update
+      - run: cargo test --locked
+      - run: ./tools/package.ps1
+      - name: Check that the tag matches Cargo.toml
+        run: |
+          if (-not (Test-Path "dist/replaylet-$env:GITHUB_REF_NAME-windows-x64.zip")) {
+            throw "Tag $env:GITHUB_REF_NAME does not match the version in Cargo.toml"
+          }
+      - name: Create a draft release
+        run: gh release create $env:GITHUB_REF_NAME (Get-ChildItem dist/* -File) --draft --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}
